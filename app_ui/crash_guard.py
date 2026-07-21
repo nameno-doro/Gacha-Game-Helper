@@ -171,6 +171,9 @@ def safe_slot(func: Callable[..., Any]) -> Callable[..., Any]:
     """装饰器：给 PySide6 槽函数加异常捕获。
 
     槽函数内异常会被写入 crash.log 并尝试显示到界面日志面板。
+    自动兼容“无参方法被带参信号连接”的情况（如 currentTextChanged
+    连接到不接受参数的 reload_calendar），多余信号参数会被丢弃。
+
     用法：
         @safe_slot
         def start_selected(self): ...
@@ -179,28 +182,47 @@ def safe_slot(func: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return func(*args, **kwargs)
+        except TypeError as exc:
+            # 信号传入了方法不需要的参数（如 currentTextChanged 传 str，
+            # dateChanged 传 QDate，但方法签名只有 self）。
+            # 丢弃多余参数重试：只保留 self（args[0]）。
+            if args and "positional argument" in str(exc):
+                try:
+                    return func(args[0])
+                except Exception:
+                    exc_type, exc_value, exc_tb = sys.exc_info()
+                    _record_error(exc_type, exc_value, exc_tb)
+                    _notify_ui(args[0], exc_value, exc_type, exc_tb)
+                    return None
+            # 非参数数量问题的 TypeError，正常记录
+            exc_type, exc_value, exc_tb = sys.exc_info()
+            _record_error(exc_type, exc_value, exc_tb)
+            _notify_ui(args[0] if args else None, exc_value, exc_type, exc_tb)
+            return None
         except Exception:
             exc_type, exc_value, exc_tb = sys.exc_info()
             _record_error(exc_type, exc_value, exc_tb)
-            # 尝试写入界面日志面板（如果第一个参数是带 log_view 的窗口）
-            self_obj = args[0] if args else None
-            log_view = getattr(self_obj, "log_view", None)
-            if log_view is not None:
-                try:
-                    tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-                    log_view.appendPlainText(f"[异常] {exc_value}\n{tb_text}")
-                except Exception:
-                    pass
-            # 尝试弹 InfoBar 提示
-            _info = getattr(self_obj, "_info", None)
-            if _info is not None:
-                try:
-                    _info("发生异常", str(exc_value))
-                except Exception:
-                    pass
+            _notify_ui(args[0] if args else None, exc_value, exc_type, exc_tb)
             return None
 
     return wrapper
+
+
+def _notify_ui(self_obj: Any, exc_value: BaseException, exc_type: type, exc_tb: Any) -> None:
+    """把异常写入界面日志面板和 InfoBar（如果可用）。"""
+    log_view = getattr(self_obj, "log_view", None)
+    if log_view is not None:
+        try:
+            tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            log_view.appendPlainText(f"[异常] {exc_value}\n{tb_text}")
+        except Exception:
+            pass
+    _info = getattr(self_obj, "_info", None)
+    if _info is not None:
+        try:
+            _info("发生异常", str(exc_value))
+        except Exception:
+            pass
 
 
 def recent_errors() -> list[str]:
