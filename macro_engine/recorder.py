@@ -240,14 +240,34 @@ class MacroRecorder:
                     self.record_key(int(data.vkCode), False)
             return user32.CallNextHookEx(None, code, message, address)
 
+        # mouse_move 节流计数器：高频鼠标移动（虚幻引擎等游戏可达 1000Hz）下，
+        # 每帧进入 Python 处理会导致光标视觉卡顿。每 _MOVE_THROTTLE 帧才处理一次，
+        # 其余直接返回，把 Python 侧处理频率降到 ~100Hz，足够录制又不卡光标。
+        _move_counter = [0]
+        _MOVE_THROTTLE = 8
+
         def mouse_proc(code, message, address):
             if code >= 0 and self.recording and not self.paused:
-                # mouse_move 且不记录移动时，跳过 ctypes.cast 和 record_mouse，
-                # 避免每帧获取 GIL 执行 Python 代码——高频鼠标移动下 GIL 开销
-                # 累积会导致 WH_MOUSE_LL 回调超时，Windows 摘除钩子使鼠标卡死。
-                if message == 0x0200 and not self.record_mouse_move:
-                    # 不记录移动时跳过 cast 和 record_mouse，避免高频鼠标移动
-                    # 下 GIL 开销累积导致钩子超时摘除（鼠标卡死）
+                # mouse_move 的快速路径：尽量减少 Python 操作，避免高频鼠标移动
+                # 下回调耗时累积导致光标视觉卡顿（虚幻引擎等游戏鼠标事件密度高）。
+                if message == 0x0200:
+                    if not self.record_mouse_move:
+                        # 不记录移动时跳过 cast 和 record_mouse
+                        return user32.CallNextHookEx(None, code, message, address)
+                    # 节流：每 N 帧才处理一次，其余直接放行不进 Python 逻辑
+                    _move_counter[0] += 1
+                    if _move_counter[0] % _MOVE_THROTTLE != 0:
+                        return user32.CallNextHookEx(None, code, message, address)
+                    data = ctypes.cast(address, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    x, y = int(data.pt.x), int(data.pt.y)
+                    # 内联抖动过滤，避免调 record_mouse 的函数开销
+                    px, py = self._previous
+                    if abs(x - px) < 8 and abs(y - py) < 8:
+                        self._previous = (x, y)
+                        return user32.CallNextHookEx(None, code, message, address)
+                    self._previous = (x, y)
+                    # 超过阈值才进 record_mouse 走坐标转换分支
+                    self.record_mouse("mouse_move", x, y)
                     return user32.CallNextHookEx(None, code, message, address)
                 data = ctypes.cast(address, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 if message == 0x020A:
