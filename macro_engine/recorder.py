@@ -323,6 +323,12 @@ class MacroRecorder:
 
     def _unhook(self) -> None:
         user32 = ctypes.windll.user32
+        # 声明 UnhookWindowsHookEx 的 argtypes，否则 ctypes 默认按 c_int（32 位）
+        # 传递参数，64 位 HHOOK 句柄高 32 位被截断导致卸载静默失败。
+        # 残留的旧钩子会与新钩子组成双倍钩子链，每帧回调耗时翻倍，
+        # 触发 Windows 低级钩子超时摘除机制，表现为二次录制必然卡死。
+        user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
         for hook in (self._keyboard_hook, self._mouse_hook):
             if hook:
                 user32.UnhookWindowsHookEx(hook)

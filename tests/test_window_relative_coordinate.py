@@ -204,6 +204,47 @@ class BeginRecordingInjectionTests(unittest.TestCase):
         self.assertEqual(recorder.window_origin, (200, 150))
 
 
+class HookCleanupTests(unittest.TestCase):
+    """录制器多次 start/stop 循环的钩子清理。"""
+
+    def test_double_start_stop_cleans_hooks(self):
+        """两次连续录制后钩子句柄清空，无泄漏。"""
+        from macro_engine.recorder import MacroRecorder
+        r = MacroRecorder()
+        for _ in range(2):
+            r._hook_loop = lambda: None  # 避免真实钩子
+            r._keyboard_hook = 123  # 模拟钩子句柄
+            r._mouse_hook = 456
+            r._thread_id = 999
+            r._unhook()
+            self.assertIsNone(r._keyboard_hook)
+            self.assertIsNone(r._mouse_hook)
+            self.assertEqual(r._thread_id, 0)
+
+    def test_stop_after_start_cleans_hooks(self):
+        """真实 start() 后 stop() 清理钩子句柄（mock 钩子安装避免真实安装）。"""
+        from macro_engine.recorder import MacroRecorder
+        r = MacroRecorder()
+        # mock _hook_loop 安装"钩子"然后循环等待 recording 变 False
+        def fake_hook_loop():
+            r._keyboard_hook = 0xFFFF
+            r._mouse_hook = 0xFFFE
+            r._thread_id = 888
+            while r.recording:
+                import time
+                time.sleep(0.001)
+        r._hook_loop = fake_hook_loop
+        from unittest.mock import patch
+        with patch("macro_engine.recorder.time.perf_counter", return_value=0.0), \
+             patch("macro_engine.recorder.MacroRecorder._cursor", return_value=(0, 0)):
+            r.start()
+        self.assertTrue(r.recording)
+        r.stop()
+        self.assertIsNone(r._keyboard_hook)
+        self.assertIsNone(r._mouse_hook)
+        self.assertEqual(r._thread_id, 0)
+
+
 class CompressMouseMovesTests(unittest.TestCase):
     """compress_mouse_moves 按坐标语义分支。"""
 
