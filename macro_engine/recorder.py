@@ -7,6 +7,21 @@ from ctypes import wintypes
 
 from .models import MacroAction
 
+# 低级鼠标钩子消息 → (事件名, 按钮) 映射。
+# 提到模块级常量，避免每次 mouse_proc 回调都重建字典——
+# WH_MOUSE_LL 回调耗时过长（>~300ms）会被 Windows 自动摘除钩子，
+# 表现为鼠标卡死。录制启动宏时平台窗口鼠标移动事件密度高，
+# 回调内重建字典会放大单帧耗时，触发超时摘除。
+_MOUSE_MESSAGE_MAP = {
+    0x0200: ("mouse_move", None),
+    0x0201: ("mouse_down", "left"),
+    0x0202: ("mouse_up", "left"),
+    0x0204: ("mouse_down", "right"),
+    0x0205: ("mouse_up", "right"),
+    0x0207: ("mouse_down", "middle"),
+    0x0208: ("mouse_up", "middle"),
+}
+
 
 class MacroRecorder:
     """Windows low-level keyboard/mouse recorder with F6/F7 reserved."""
@@ -143,8 +158,15 @@ class MacroRecorder:
                 return
             self._append(MacroAction(event, self._elapsed(), x=dx, y=dy, relative=True))
         else:
-            # 原绝对坐标逻辑
-            self._previous = (x, y)
+            # 绝对坐标逻辑：mouse_move 同样需要抖动过滤，避免事件暴增导致
+            # WH_MOUSE_LL 回调耗时累积触发 Windows 钩子超时摘除（鼠标卡死）
+            if event == "mouse_move":
+                dx, dy = x - self._previous[0], y - self._previous[1]
+                self._previous = (x, y)
+                if abs(dx) < 8 and abs(dy) < 8:
+                    return
+            else:
+                self._previous = (x, y)
             self._append(MacroAction(event, self._elapsed(), x=x, y=y, button=button, delta=delta, relative=False))
 
     def _append(self, action: MacroAction) -> None:
@@ -221,13 +243,14 @@ class MacroRecorder:
         def mouse_proc(code, message, address):
             if code >= 0 and self.recording and not self.paused:
                 data = ctypes.cast(address, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                mapping = {0x0200: ("mouse_move", None), 0x0201: ("mouse_down", "left"), 0x0202: ("mouse_up", "left"), 0x0204: ("mouse_down", "right"), 0x0205: ("mouse_up", "right"), 0x0207: ("mouse_down", "middle"), 0x0208: ("mouse_up", "middle")}
                 if message == 0x020A:
                     delta = ctypes.c_short(data.mouseData >> 16).value
                     self.record_mouse("mouse_scroll", int(data.pt.x), int(data.pt.y), delta=delta)
-                elif message in mapping:
-                    event, button = mapping[message]
-                    self.record_mouse(event, int(data.pt.x), int(data.pt.y), button=button)
+                else:
+                    mapped = _MOUSE_MESSAGE_MAP.get(message)
+                    if mapped is not None:
+                        event, button = mapped
+                        self.record_mouse(event, int(data.pt.x), int(data.pt.y), button=button)
             return user32.CallNextHookEx(None, code, message, address)
 
         self._keyboard_proc = callback_type(key_proc)

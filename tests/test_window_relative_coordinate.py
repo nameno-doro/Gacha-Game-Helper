@@ -105,6 +105,22 @@ class RecordMouseWindowRelativeTests(unittest.TestCase):
         self.assertEqual(a.x, 1200)
         self.assertEqual(a.y, 800)
 
+    def test_absolute_mode_move_jitter_filtered(self):
+        """绝对模式 mouse_move 抖动过滤：位移 < 8 不记录，避免事件暴增卡死钩子。"""
+        r = self._make_recorder()
+        r.absolute_mode = True
+        r.record_mouse_move = True
+        r._previous = (100, 100)
+        # 位移仅 (3, 2)，小于阈值 8，应被过滤
+        r.record_mouse("mouse_move", 103, 102)
+        self.assertEqual(len(r.actions), 0)
+        # 位移 (20, 15) 超过阈值，应记录
+        r.record_mouse("mouse_move", 120, 115)
+        self.assertEqual(len(r.actions), 1)
+        self.assertFalse(r.actions[0].relative)
+        self.assertEqual(r.actions[0].x, 120)
+        self.assertEqual(r.actions[0].y, 115)
+
     def test_no_origin_falls_back_to_mouse_delta(self):
         """非绝对模式但 window_origin=(0,0) → 回落为鼠标相对位移（历史行为）。"""
         r = self._make_recorder()
