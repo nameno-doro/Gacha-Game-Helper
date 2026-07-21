@@ -270,6 +270,8 @@ class MainWindow(FluentWindow):
         self.game_detail.setReadOnly(True)
         detail_layout.addWidget(self.game_detail)
         detail_actions = QHBoxLayout()
+        record_launch = PrimaryPushButton(FluentIcon.CAMERA, "录制启动宏", detail_panel)
+        record_launch.clicked.connect(self.record_launch_macro)
         edit = PushButton(FluentIcon.EDIT, "编辑", detail_panel)
         edit.clicked.connect(self.edit_selected_game)
         move_up = PushButton(FluentIcon.UP, "上移", detail_panel)
@@ -280,7 +282,7 @@ class MainWindow(FluentWindow):
         update.clicked.connect(self.update_selected_game)
         remove = PushButton(FluentIcon.DELETE, "删除", detail_panel)
         remove.clicked.connect(self.delete_selected_game)
-        for button in (edit, move_up, move_down, update, remove):
+        for button in (record_launch, edit, move_up, move_down, update, remove):
             detail_actions.addWidget(button)
         detail_layout.addLayout(detail_actions)
         game_splitter.addWidget(detail_panel)
@@ -712,6 +714,7 @@ class MainWindow(FluentWindow):
         lines = [
             f"名称：{game.name}", f"标识：{game.id}", f"脚本路径：{game.path}",
             f"启动文件：{game.launch_file or '自动识别'}", f"启动参数：{game.launch_args or '-'}",
+            f"启动宏：{game.launch_macro or '无'}",
             f"默认任务：{game.default_task}", f"任务：{', '.join(game.task_profiles) or '-'}",
             f"分组：{game.concurrent_group}", f"版本：{self.version_status.get(game.id, '-')}",
             f"运行状态：{self.runtime_status.get(game.id, game.display_status())}",
@@ -756,6 +759,7 @@ class MainWindow(FluentWindow):
             ("launch_file", "启动文件", game.launch_file), ("launch_args", "启动参数", game.launch_args),
             ("default_task", "默认任务", game.default_task), ("task_profiles", "任务配置 JSON", json.dumps(game.task_profiles, ensure_ascii=False)),
             ("pre_launch", "前置启动命令", game.pre_launch),
+            ("launch_macro", "启动宏路径（相对路径，可用录制按钮自动填）", game.launch_macro),
             ("batch_group", "批次分组", game.batch_group), ("github_repo", "GitHub 仓库（owner/repo）", game.github_repo),
             ("game_process_names", "游戏进程名（逗号分隔）", ", ".join(game.game_process_names)),
             ("update_exclude", "更新排除项（逗号分隔）", ", ".join(game.update_exclude)),
@@ -1121,6 +1125,28 @@ class MainWindow(FluentWindow):
         self._info("凭据已保存", "敏感值已存入 Windows Credential Manager，不会写入 JSON。")
 
     @safe_slot
+    def record_launch_macro(self) -> None:
+        """为当前选中游戏录制启动宏（平台依赖型游戏拉起游戏本体的操作）。
+
+        录制的宏保存为 macros/<game_id>/launch.macro 并写入 game.launch_macro 字段，
+        后续 launch_script 会在 pre_launch 后播放此宏把游戏拉到前台。
+        流程复用 record_macro 的延迟录制机制，用 _record_is_launch 标志区分保存路径。
+        """
+        row = self.games_table.currentRow()
+        if row < 0 or row >= len(self.games):
+            self._info("请选择游戏", "请先在游戏库选择要录制启动宏的游戏")
+            return
+        if self.games[row].launch_file and not self.games[row].pre_launch:
+            reply = QMessageBox.question(self, "确认", "该游戏未配置前置启动命令（pre_launch）。启动宏通常需要先启动平台，是否继续录制？")
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self._record_game_id = self.games[row].id
+        self._record_name = "launch"
+        self._record_is_launch = True
+        self._info("准备录制启动宏", "请先手动打开游戏平台并定位到游戏图标页面。3 秒后开始录制，录制完成后游戏应已在前台。按 F7 或点击“停止录制（F7）”停止。")
+        QTimer.singleShot(3000, self._start_delayed_recording)
+
+    @safe_slot
     def record_macro(self) -> None:
         row = self.games_table.currentRow()
         if row < 0 or row >= len(self.games):
@@ -1131,6 +1157,7 @@ class MainWindow(FluentWindow):
             return
         self._record_game_id = self.games[row].id
         self._record_name = name or "未命名宏"
+        self._record_is_launch = False
         self._info("准备录制", "3 秒内切换到游戏窗口；按 F7 或点击“停止录制（F7）”按钮停止，可点“暂停录制”暂停。")
         QTimer.singleShot(3000, self._start_delayed_recording)
 
@@ -1201,6 +1228,17 @@ class MainWindow(FluentWindow):
         if editor.exec() != QDialog.DialogCode.Accepted:
             self._info("宏未保存", "已取消编辑，录制内容已丢弃")
             return
+        # 启动宏走独立保存路径：存为 launch.macro 并写入 game.launch_macro 字段
+        if getattr(self, "_record_is_launch", False):
+            try:
+                self._save_launch_macro(macro)
+            except Exception as exc:
+                self._info("启动宏未保存", str(exc))
+                return
+            self._record_is_launch = False
+            self.reload_data()
+            self._info("启动宏已保存", "该游戏启动时会先播放此宏拉起游戏")
+            return
         try:
             self.macro_service.save(macro)
         except Exception as exc:
@@ -1208,6 +1246,14 @@ class MainWindow(FluentWindow):
             return
         self.reload_data()
         self._info("宏已保存", "可在宏库查看或加入计划")
+
+    def _save_launch_macro(self, macro: Macro) -> None:
+        """保存启动宏到 macros/<game_id>/launch.macro 并写入 game.launch_macro 字段。"""
+        from macro_engine.storage import save_macro
+        rel_path = f"macros/{macro.meta.game_id}/launch.macro"
+        path = self.base_dir / rel_path
+        save_macro(macro, path)
+        self.library.update_game(macro.meta.game_id, {"launch_macro": rel_path})
 
     @safe_slot
     def edit_selected_macro(self) -> None:

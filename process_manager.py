@@ -267,6 +267,39 @@ def parse_launch_args(raw_args: str) -> list[str]:
         return text.split()
 
 
+def _play_launch_macro(macro_path: Path) -> tuple[bool, str]:
+    """同步播放启动宏，等待完成。返回 (是否成功, 消息)。
+
+    启动宏是用户录制的"点击游戏图标"操作序列，用于平台依赖型游戏
+    （胜利女神/尘白等）拉起游戏本体。MacroPlayer 同步播放，完成或
+    失败后返回。宏播放期间占用前台输入，最多等待 60 秒。
+    """
+    import time as _t
+    try:
+        from macro_engine.storage import load_macro
+        from macro_engine.player import MacroPlayer
+    except Exception as exc:
+        return False, f"宏引擎加载失败: {exc}"
+    try:
+        macro = load_macro(macro_path)
+    except Exception as exc:
+        return False, f"宏文件加载失败: {exc}"
+    player = MacroPlayer()
+    ok, msg = player.start(macro, loop_count=1, speed=1.0)
+    if not ok:
+        return False, msg
+    # 同步等待播放完成（启动宏通常几秒到十几秒）
+    deadline = _t.monotonic() + 60
+    while player.running and _t.monotonic() < deadline:
+        _t.sleep(0.2)
+    if player.running:
+        player.stop("启动宏超时")
+        return False, "启动宏播放超时"
+    if player.error:
+        return False, player.error
+    return True, "启动宏播放完成"
+
+
 def resolve_launch_args(game, task_name: Optional[str] = None) -> list[str]:
     profile_name = (task_name or game.default_task or "").strip()
     profile_args = ""
@@ -290,7 +323,7 @@ def launch_script(game, task_name: Optional[str] = None) -> tuple[Optional[subpr
             return None, f"未找到启动文件，已打开文件夹: {target}"
 
 
-        # Pre-launch (e.g. start emulator)
+        # Pre-launch (e.g. start emulator / 游戏平台)
         if getattr(game, "pre_launch", None):
             import subprocess as _sp
             _sp.Popen(game.pre_launch, shell=True, creationflags=_sp.CREATE_NO_WINDOW)
@@ -301,6 +334,21 @@ def launch_script(game, task_name: Optional[str] = None) -> tuple[Optional[subpr
             except Exception:
                 pass
             _t.sleep(15)
+
+        # 【宏启动阶段】平台依赖型游戏：pre_launch 拉起平台后，播放用户录制的
+        # 启动宏（点击游戏图标等操作）把游戏本体拉到前台，再继续执行自动化脚本。
+        launch_macro = getattr(game, "launch_macro", "").strip()
+        if launch_macro:
+            base_dir = Path(__file__).resolve().parent
+            macro_path = base_dir / launch_macro
+            if not macro_path.exists():
+                return None, f"启动宏文件不存在: {launch_macro}"
+            macro_ok, macro_msg = _play_launch_macro(macro_path)
+            if not macro_ok:
+                return None, f"启动宏播放失败: {macro_msg}"
+            # 宏播放完，游戏应已在前台；给游戏加载留一点时间再启动自动化脚本
+            import time as _t
+            _t.sleep(3)
 
         suffix = target.suffix.lower()
         cmd = [sys.executable, str(target), *extra_args] if suffix == ".py" else [str(target), *extra_args]

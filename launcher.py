@@ -65,6 +65,9 @@ class GameEntry:
     github_repo: str = ""
     update_exclude: list = field(default_factory=list)
     batch_group: str = ""
+    # 启动宏文件相对路径（.macro）：非空时在 pre_launch 后、launch_file 前播放，
+    # 用于平台依赖型游戏（胜利女神/尘白等）拉起游戏本体，替代硬编码启动脚本
+    launch_macro: str = ""
 
     def folder_path(self) -> Path:
         return Path(self.path)

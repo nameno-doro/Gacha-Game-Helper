@@ -32,7 +32,7 @@ class GameLibraryService:
             "name", "path", "start_type", "launch_file", "launch_args", "task_profiles",
             "default_task", "close_game_after", "tracking_only", "game_process_names",
             "concurrent_group", "pre_launch", "exclusive", "github_repo", "update_exclude",
-            "enabled", "batch_group",
+            "enabled", "batch_group", "launch_macro",
         }
         for key, value in changes.items():
             if key in allowed:
