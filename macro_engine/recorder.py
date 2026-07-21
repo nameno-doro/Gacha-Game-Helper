@@ -90,6 +90,13 @@ class MacroRecorder:
         self._total_paused_time = 0.0
         # 重置窗口原点，避免上一次录制的原点残留；由 begin_recording 重新注入
         self.window_origin = (0, 0)
+        # 主动触发垃圾回收并临时禁用：第一次录制后产生的 MacroAction 等垃圾
+        # 会在第二次录制期间触发 Python GC Stop-The-World 暂停，
+        # 导致 WH_MOUSE_LL 回调拿不到 GIL → 鼠标光标冻结。
+        # 录制只在几个到几十秒内，禁用 GC 不会造成内存问题。
+        import gc
+        gc.collect()
+        gc.disable()
         self._thread = threading.Thread(target=self._hook_loop, daemon=True, name="macro-recorder")
         self._thread.start()
         _diag("start() ok, recording=%s thread=%s", self.recording, self._thread.ident)
@@ -129,6 +136,9 @@ class MacroRecorder:
 
     def stop(self) -> list[MacroAction]:
         self.recording = False
+        # 恢复垃圾回收（录制期间禁用以防止 STW 暂停冻鼠标）
+        import gc
+        gc.enable()
         if self._thread_id:
             ctypes.windll.user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)
         if self._thread and self._thread.is_alive():
