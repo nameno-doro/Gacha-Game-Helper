@@ -1,27 +1,30 @@
 from __future__ import annotations
 
 import ctypes
-import logging
+import os
 import threading
 import time
 from ctypes import wintypes
 
 from .models import MacroAction
 
-# 录制器诊断日志：写入总控台根目录的 recorder.log
-# 用于追踪"第二次录制卡死"问题的录制状态变迁
-_rec_logger = logging.getLogger("macro_recorder")
-_rec_logger.setLevel(logging.DEBUG)
-if not _rec_logger.handlers:
+# 录制器诊断日志：直接用文件写，避免 logging 模块的缓存问题。
+# 路径：总控台根目录/recorder.log（相对于 macro_engine/..）
+_DIAG_LOG_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "recorder.log")
+)
+
+def _diag(msg: str, *args) -> None:
+    """写入诊断日志，每次调用都 flush 确保不丢失。"""
     try:
-        import os
-        _log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "recorder.log")
-        _handler = logging.FileHandler(os.path.abspath(_log_path), mode="w", encoding="utf-8")
-        _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S.%f"))
-        _rec_logger.addHandler(_handler)
-        _rec_logger.info("===== 录制器诊断日志开始 =====")
-    except Exception as exc:
-        _rec_logger.addHandler(logging.NullHandler())
+        if args:
+            msg = msg % args
+        ts = time.perf_counter()
+        with open(_DIAG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{ts:.3f} [{threading.current_thread().name}] {msg}\n")
+            f.flush()
+    except Exception:
+        pass
 
 # 低级鼠标钩子消息 → (事件名, 按钮) 映射。
 # 提到模块级常量，避免每次 mouse_proc 回调都重建字典——
@@ -89,7 +92,7 @@ class MacroRecorder:
         self.window_origin = (0, 0)
         self._thread = threading.Thread(target=self._hook_loop, daemon=True, name="macro-recorder")
         self._thread.start()
-        _rec_logger.info("start() ok, recording=%s thread=%s", self.recording, self._thread.ident)
+        _diag("start() ok, recording=%s thread=%s", self.recording, self._thread.ident)
 
     def pause(self) -> None:
         """暂停录制：暂停期间不记录事件，恢复后时间戳保持连续。
@@ -132,7 +135,7 @@ class MacroRecorder:
             self._thread.join(timeout=1.5)
         self._unhook()
         self._thread = None
-        _rec_logger.info("stop() complete, actions=%d, recording=%s", len(self.actions), self.recording)
+        _diag("stop() complete, actions=%d, recording=%s", len(self.actions), self.recording)
         with self._lock:
             # 窗口相对模式下 mouse_move 不压缩，保留全部客户区坐标帧
             win_left, win_top = self.window_origin
@@ -141,7 +144,7 @@ class MacroRecorder:
 
     def record_key(self, key: int, down: bool) -> None:
         if key == 0x76 and down:
-            _rec_logger.info("F7 pressed, stop_requested=True recording=False, thread=%s",
+            _diag("F7 pressed, stop_requested=True recording=False, thread=%s",
                             threading.current_thread().name)
             self.stop_requested = True
             self.recording = False
@@ -331,7 +334,7 @@ class MacroRecorder:
             self.recording = False
             self._unhook()
             return
-        _rec_logger.info("_hook_loop 钩子安装成功 kb=0x%x mh=0x%x thread_id=%d",
+        _diag("_hook_loop 钩子安装成功 kb=0x%x mh=0x%x thread_id=%d",
                         self._keyboard_hook, self._mouse_hook, self._thread_id)
         message = wintypes.MSG()
         while self.recording:
@@ -358,7 +361,7 @@ class MacroRecorder:
         user32.UnhookWindowsHookEx.restype = wintypes.BOOL
         kh, mh = self._keyboard_hook, self._mouse_hook
         if kh or mh:
-            _rec_logger.info("_unhook() keyboard=%s mouse=%s",
+            _diag("_unhook() keyboard=%s mouse=%s",
                            hex(kh) if kh else 0, hex(mh) if mh else 0)
         for hook in (kh, mh):
             if hook:
@@ -367,4 +370,4 @@ class MacroRecorder:
         self._mouse_hook = None
         self._thread_id = 0
         if kh or mh:
-            _rec_logger.info("_unhook() complete (keyboard=None mouse=None)")
+            _diag("_unhook() complete (keyboard=None mouse=None)")
