@@ -1,0 +1,1455 @@
+"""
+游戏添加向导 — 根据游戏名自动查找资源并配置。
+核心流程：查注册表 → GitHub搜索/clone → 安装依赖 → 扫描推断 → 确认对话框 → 写入配置。
+
+依赖: git (系统命令), pip (Python 包管理器)
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tkinter as tk
+import urllib.request
+import zipfile
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+from tkinter import ttk, messagebox
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# 路径常量
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_DIR = BASE_DIR / "config"
+GAMES_CONFIG_PATH = CONFIG_DIR / "games.json"
+BILI_CONFIG_PATH = CONFIG_DIR / "bili_tracker.json"
+REGISTRY_PATH = CONFIG_DIR / "game_registry.json"
+AUTO_MOBILEGAME_DIR = BASE_DIR / "auto_mobilegame"
+
+# 并发分组选项（与 launcher.py 保持同步）
+CONCURRENT_GROUPS = [
+    "mumu模拟器（并行）",
+    "mumu模拟器（独立）",
+    "客户端（并行）",
+    "客户端（独立）",
+]
+
+# 游戏类型 → start_type 映射
+GAME_TYPE_START_MAP = {
+    "ok-script": "auto",
+    "MaaFramework": "gui",
+    "batch": "gui",
+    "tracking": "auto",
+}
+
+
+# ---------------------------------------------------------------------------
+# 1) 注册表搜索
+# ---------------------------------------------------------------------------
+def load_registry() -> dict:
+    """加载游戏注册表，文件不存在则返回空字典。"""
+    if not REGISTRY_PATH.exists():
+        return {"games": {}}
+    try:
+        return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, IOError) as exc:
+        print(f"[GameWizard] 注册表加载失败: {exc}")
+        return {"games": {}}
+
+
+def search_registry(name: str) -> list[tuple[str, dict]]:
+    """在注册表中搜索匹配的游戏。
+
+    返回 [(游戏中文名, 配置字典), ...]，按匹配度排序：
+    - 精确匹配排最前
+    - 子串匹配次之
+    - 模糊匹配（编辑距离）兜底
+    """
+    registry = load_registry()
+    games_dict = registry.get("games", {})
+    name_lower = name.strip().lower()
+
+    exact: list[tuple[str, dict]] = []
+    substring: list[tuple[str, dict]] = []
+    fuzzy: list[tuple[str, dict]] = []
+
+    for game_name, config in games_dict.items():
+        gn_lower = game_name.lower()
+        if gn_lower == name_lower:
+            exact.append((game_name, config))
+        elif name_lower in gn_lower or gn_lower in name_lower:
+            substring.append((game_name, config))
+        else:
+            # 简单字符重叠率作为模糊匹配
+            common = len(set(name_lower) & set(gn_lower))
+            if common >= 2:
+                fuzzy.append((game_name, config))
+
+    return exact + substring + fuzzy
+
+
+# ---------------------------------------------------------------------------
+# 2) GitHub 搜索
+# ---------------------------------------------------------------------------
+def search_github(game_name: str) -> list[dict]:
+    """通过 GitHub Search API 搜索游戏脚本仓库。
+
+    返回仓库信息列表 [{full_name, description, html_url, ...}, ...]。
+    网络不可用或 API 限流时返回空列表。
+    """
+    import urllib.request
+    import urllib.parse
+
+    # 搜索关键词：游戏名 + script/maa/ok-script
+    queries = [
+        f"{game_name} script",
+        f"{game_name} maa",
+        f"{game_name} ok-script",
+    ]
+    all_results: list[dict] = []
+    seen: set[str] = set()
+
+    for q in queries:
+        try:
+            encoded = urllib.parse.quote(q)
+            url = f"https://api.github.com/search/repositories?q={encoded}&sort=stars&order=desc&per_page=5"
+            req = urllib.request.Request(url, headers={"Accept": "application/vnd.github.v3+json"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for item in data.get("items", []):
+                    full_name = item.get("full_name", "")
+                    if full_name not in seen:
+                        seen.add(full_name)
+                        all_results.append({
+                            "full_name": full_name,
+                            "description": item.get("description", ""),
+                            "html_url": item.get("html_url", ""),
+                            "clone_url": item.get("clone_url", ""),
+                            "stars": item.get("stargazers_count", 0),
+                        })
+        except Exception:
+            continue
+
+    # 按 stars 排序
+    all_results.sort(key=lambda r: r.get("stars", 0), reverse=True)
+    return all_results[:10]
+
+
+# ---------------------------------------------------------------------------
+# 3) 仓库克隆
+# ---------------------------------------------------------------------------
+def clone_repo(github_repo: str, log_callback=None) -> tuple[Optional[Path], str]:
+    """克隆 GitHub 仓库到 auto_mobilegame/ 目录。
+
+    Args:
+        github_repo: "owner/repo" 格式的仓库标识
+        log_callback: 可选的日志回调函数，签名为 (message: str) -> None
+
+    Returns:
+        (本地路径, 消息)。失败时路径为 None。
+    """
+    repo_name = github_repo.split("/")[-1]
+    target_dir = AUTO_MOBILEGAME_DIR / repo_name
+
+    if target_dir.exists():
+        return target_dir, f"目录已存在: {target_dir}"
+
+    clone_url = f"https://github.com/{github_repo}.git"
+    cmd = ["git", "clone", "--depth", "1", clone_url, str(target_dir)]
+
+    def _log(msg: str) -> None:
+        if log_callback:
+            log_callback(msg)
+        print(f"[GameWizard] {msg}")
+
+    _log(f"正在克隆 {github_repo} ...")
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            cwd=str(AUTO_MOBILEGAME_DIR),
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        if result.returncode != 0:
+            error_msg = result.stderr.strip() or "未知错误"
+            _log(f"克隆失败: {error_msg}")
+            return None, f"Git 克隆失败: {error_msg}"
+        _log(f"克隆完成 → {target_dir}")
+        return target_dir, "克隆成功"
+    except subprocess.TimeoutExpired:
+        return None, "克隆超时（超过 120 秒）"
+    except FileNotFoundError:
+        return None, "系统未安装 Git，请先安装 Git 或手动放置脚本目录"
+    except Exception as exc:
+        return None, f"克隆异常: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# 4) 游戏类型检测
+# ---------------------------------------------------------------------------
+def clone_repo_with_fallback(
+    github_repo: str,
+    clone_urls: list[str],
+    log_callback=None,
+) -> tuple[Optional[Path], str]:
+    """Clone through GitHub first and configured mirrors after a failure."""
+    repo_name = github_repo.split("/")[-1]
+    target_dir = AUTO_MOBILEGAME_DIR / repo_name
+    if target_dir.exists():
+        return target_dir, f"Directory already exists: {target_dir}"
+
+    def log(message: str) -> None:
+        if log_callback:
+            log_callback(message)
+        print(f"[GameWizard] {message}")
+
+    errors: list[str] = []
+    for index, clone_url in enumerate(clone_urls):
+        source = "GitHub" if index == 0 else "domestic mirror"
+        log(f"Cloning {github_repo} through {source}...")
+        try:
+            result = subprocess.run(
+                ["git", "clone", "--depth", "1", clone_url, str(target_dir)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=str(AUTO_MOBILEGAME_DIR),
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append(f"{source}: timeout")
+        except FileNotFoundError:
+            return None, "Git is not installed. Install Git or add the script manually."
+        except Exception as exc:
+            errors.append(f"{source}: {exc}")
+        else:
+            if result.returncode == 0:
+                log(f"Clone completed through {source}: {target_dir}")
+                return target_dir, "Clone completed"
+            errors.append(f"{source}: {result.stderr.strip() or 'unknown error'}")
+
+        # A failed clone can leave a partial directory that blocks the retry.
+        if target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
+        if index < len(clone_urls) - 1:
+            log("GitHub clone failed; trying the configured domestic mirror.")
+    return None, "Git clone failed: " + "; ".join(errors)
+
+
+def download_latest_release_asset(
+    github_repo: str,
+    asset_keywords: list[str],
+    log_callback=None,
+) -> tuple[Optional[Path], str]:
+    """Download and extract the latest GitHub release asset into auto_mobilegame."""
+    repo_name = github_repo.split("/")[-1]
+    target_dir = AUTO_MOBILEGAME_DIR / repo_name
+    if target_dir.exists():
+        return target_dir, f"Directory already exists: {target_dir}"
+
+    def log(message: str) -> None:
+        if log_callback:
+            log_callback(message)
+        print(f"[GameWizard] {message}")
+
+    api_url = f"https://api.github.com/repos/{github_repo}/releases/latest"
+    log(f"Querying latest release for {github_repo}...")
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": "mobile-scripts/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return None, f"GitHub release query failed: {exc}"
+
+    keywords = [item.lower() for item in asset_keywords if item]
+    selected: dict | None = None
+    for asset in release.get("assets", []):
+        name = str(asset.get("name", "")).lower()
+        if name.endswith(".zip") and all(keyword in name for keyword in keywords):
+            selected = asset
+            break
+    if selected is None:
+        return None, "No matching release asset found."
+
+    download_url = selected.get("browser_download_url", "")
+    if not download_url:
+        return None, "Release asset has no download URL."
+
+    AUTO_MOBILEGAME_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        archive_path = Path(tmp) / str(selected.get("name", "release.zip"))
+        errors: list[str] = []
+        urls = [download_url, f"https://ghfast.top/{download_url}"]
+        for index, url in enumerate(urls):
+            source = "GitHub release" if index == 0 else "domestic release mirror"
+            try:
+                log(f"Downloading {selected.get('name')} through {source}...")
+                req = urllib.request.Request(url, headers={"User-Agent": "mobile-scripts/1.0"})
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    downloaded = 0
+                    last_percent = -1
+                    with archive_path.open("wb") as handle:
+                        while True:
+                            chunk = resp.read(1024 * 256)
+                            if not chunk:
+                                break
+                            handle.write(chunk)
+                            downloaded += len(chunk)
+                            if total:
+                                percent = int(downloaded * 100 / total)
+                                if percent == 100 or percent >= last_percent + 5:
+                                    last_percent = percent
+                                    log(f"Download progress: {percent}% ({downloaded // 1024} KB / {total // 1024} KB)")
+                            elif downloaded // (1024 * 1024) > last_percent:
+                                last_percent = downloaded // (1024 * 1024)
+                                log(f"Downloaded {downloaded // 1024} KB...")
+                log(f"Downloaded {selected.get('name')} through {source}.")
+                break
+            except Exception as exc:
+                errors.append(f"{source}: {exc}")
+        else:
+            return None, "Release download failed: " + "; ".join(errors)
+
+        try:
+            log(f"Extracting {selected.get('name')}...")
+            with zipfile.ZipFile(archive_path) as archive:
+                _extract_zip_safely(archive, target_dir)
+            _flatten_single_directory(target_dir)
+            log(f"Release extracted to {target_dir}.")
+            return target_dir, "Release downloaded"
+        except Exception as exc:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            return None, f"Release extract failed: {exc}"
+
+
+def _flatten_single_directory(target_dir: Path) -> None:
+    children = list(target_dir.iterdir())
+    if len(children) != 1 or not children[0].is_dir():
+        return
+    inner = children[0]
+    temp_dir = target_dir.with_name(target_dir.name + ".extracting")
+    if temp_dir.exists():
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    inner.rename(temp_dir)
+    target_dir.rmdir()
+    temp_dir.rename(target_dir)
+
+
+def _extract_zip_safely(archive: zipfile.ZipFile, target_dir: Path) -> None:
+    root = target_dir.resolve()
+    for member in archive.infolist():
+        destination = (target_dir / member.filename).resolve()
+        if destination != root and root not in destination.parents:
+            raise ValueError(f"Unsafe archive path: {member.filename}")
+    archive.extractall(target_dir)
+
+
+def detect_game_type(repo_path: Path) -> str:
+    """扫描仓库目录，判断游戏脚本类型。
+
+    Returns:
+        "ok-script" | "MaaFramework" | "batch" | "unknown"
+    """
+    files = {f.name.lower() for f in repo_path.iterdir() if f.is_file()}
+    dirs = {d.name.lower() for d in repo_path.iterdir() if d.is_dir()}
+
+    # MaaFramework: release packages contain MFAAvalonia.exe; source repositories
+    # usually contain interface.json and package the executable during release.
+    if "mfaavalonia.exe" in files or "interface.json" in files:
+        return "MaaFramework"
+    # ok-script: 有 main.py + config.py + ok_templates/
+    if "main.py" in files and "config.py" in files:
+        return "ok-script"
+    # 批处理: 有 启动.bat 且无 main.py
+    if any(f.endswith(".bat") for f in files) and "main.py" not in files:
+        return "batch"
+    # 仅追踪: 无实际脚本
+    return "unknown"
+
+
+def find_requirements(repo_path: Path) -> Optional[Path]:
+    """查找仓库中的依赖声明文件。
+
+    优先级: requirements.txt > requirements.in > pyproject.toml
+    Returns 文件路径或 None。
+    """
+    for fname in ("requirements.txt", "requirements.in", "pyproject.toml"):
+        candidate = repo_path / fname
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def install_requirements(repo_path: Path, log_callback=None) -> tuple[bool, str]:
+    """自动安装 Python 依赖。
+
+    使用当前 Python 解释器执行 `pip install -r <requirements_file>`。
+    MaaFramework 类项目无 pip 依赖时自动跳过。
+
+    Returns:
+        (success, message)
+    """
+    req_file = find_requirements(repo_path)
+    if req_file is None:
+        return True, "未检测到依赖文件，跳过安装"
+
+    def _log(msg: str) -> None:
+        if log_callback:
+            log_callback(msg)
+        print(f"[GameWizard] {msg}")
+
+    _log(f"正在安装依赖: {req_file.name} ...")
+
+    # 构建 pip install 命令
+    normalized_req = None
+    try:
+        requirements_text = req_file.read_bytes().decode("utf-8", errors="replace")
+        fd, temp_path = tempfile.mkstemp(prefix="codex-req-", suffix=".txt")
+        os.close(fd)
+        normalized_req = Path(temp_path)
+        normalized_req.write_text(requirements_text, encoding="utf-8")
+    except OSError:
+        normalized_req = req_file
+
+    pip_cmd = [
+        sys.executable, "-m", "pip", "install",
+        "-r", str(normalized_req),
+        "--quiet", "--disable-pip-version-check",
+    ]
+
+    pip_env = os.environ.copy()
+    pip_env.update({
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PIP_NO_COLOR": "1",
+    })
+
+    try:
+        result = subprocess.run(
+            pip_cmd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=pip_env,
+            timeout=300,  # 5 分钟超时，某些包可能很大
+            cwd=str(repo_path),
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        if result.returncode == 0:
+            _log("依赖安装完成 ✓")
+            return True, "依赖安装成功"
+        else:
+            error_summary = result.stderr.strip().split("\n")[-3:]  # 最后 3 行
+            error_msg = "; ".join(error_summary) or "未知错误"
+            _log(f"依赖安装失败: {error_msg}")
+            return False, f"pip install 失败: {error_msg}"
+    except subprocess.TimeoutExpired:
+        return False, "依赖安装超时（超过 5 分钟）"
+    except Exception as exc:
+        return False, f"依赖安装异常: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# 5) 仓库配置扫描
+# ---------------------------------------------------------------------------
+def scan_repo_config(repo_path: Path, game_type: str) -> dict:
+    """根据游戏类型扫描仓库，推断配置字段。
+
+    Returns 包含推断字段的字典，可直接合并到 GameEntry 构造参数中。
+    """
+    config: dict = {
+        "path": str(repo_path),
+        "start_type": GAME_TYPE_START_MAP.get(game_type, "auto"),
+        "launch_file": "",
+        "launch_args": "",
+        "task_profiles": {},
+        "default_task": "",
+        "game_process_names": [],
+        "close_game_after": False,
+    }
+
+    if game_type == "ok-script":
+        config.update(_scan_ok_script(repo_path))
+    elif game_type == "MaaFramework":
+        config.update(_scan_maa(repo_path))
+    elif game_type == "batch":
+        config.update(_scan_batch(repo_path))
+    elif game_type == "tracking":
+        config["start_type"] = "auto"
+        config["launch_file"] = ""
+
+    return config
+
+
+def _scan_ok_script(repo_path: Path) -> dict:
+    """扫描 ok-script 系项目，推断启动配置。"""
+    result: dict = {
+        "launch_file": "main.py",
+        "launch_args": "-t 1 -e",
+        "task_profiles": {},
+        "default_task": "daily",
+    }
+
+    # 尝试从 config.py 解析任务列表
+    config_py = repo_path / "config.py"
+    if config_py.exists():
+        try:
+            content = config_py.read_text(encoding="utf-8")
+            # 解析 TASK_NAMES 或类似字典
+            tasks = _parse_task_dict(content)
+            if tasks:
+                result["task_profiles"] = tasks
+                result["default_task"] = list(tasks.keys())[0]
+        except Exception:
+            pass
+
+    # 常见进程名模式: NTEGame.exe, GF2_Exilium.exe, Client-Win64-Shipping.exe
+    result["game_process_names"] = _guess_process_names(repo_path)
+
+    return result
+
+
+def _scan_maa(repo_path: Path) -> dict:
+    """扫描 MaaFramework 系项目，推断启动配置。"""
+    result: dict = {
+        "launch_file": "MFAAvalonia.exe",
+        "launch_args": "",
+        "task_profiles": {},
+        "default_task": "",
+    }
+
+    # 从 interface.json 解析 pipeline 任务列表
+    interface_json = repo_path / "interface.json"
+    if interface_json.exists():
+        try:
+            data = json.loads(interface_json.read_text(encoding="utf-8"))
+            tasks = _parse_interface_tasks(data)
+            if tasks:
+                result["task_profiles"] = tasks
+        except Exception:
+            pass
+
+    # 检查是否有关联的 Python 启动脚本
+    if (repo_path / "main.py").exists():
+        result["launch_file"] = "main.py"
+
+    # 检查 click_launcher_start.py
+    if (repo_path / "click_launcher_start.py").exists():
+        result["launch_file"] = "click_launcher_start.py"
+        result["start_type"] = "auto"
+
+    result["game_process_names"] = _guess_process_names(repo_path)
+
+    return result
+
+
+def _scan_batch(repo_path: Path) -> dict:
+    """扫描批处理类项目，推断启动配置。"""
+    result: dict = {
+        "launch_file": "",
+        "launch_args": "",
+        "task_profiles": {},
+        "default_task": "",
+        "start_type": "gui",
+    }
+
+    # 找启动批处理文件
+    for fname in ("启动.bat", "run.bat", "start.bat"):
+        if (repo_path / fname).exists():
+            result["launch_file"] = fname
+            break
+
+    result["game_process_names"] = _guess_process_names(repo_path)
+    return result
+
+
+def _parse_task_dict(content: str) -> dict[str, str]:
+    """从 Python 源码中解析任务名→参数映射。
+
+    支持的格式:
+        TASK_NAMES = {"daily": "-t 1 -e", "weekly": "-t 2 -e"}
+        TASK_ARGS = {...}
+        task_profiles = {...}
+    """
+    patterns = [
+        r'(?:TASK_NAMES|TASK_ARGS|task_profiles|TASK_MAP)\s*=\s*(\{[^}]+\})',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, content, re.DOTALL)
+        if not match:
+            continue
+        dict_str = match.group(1)
+        # 安全解析：用 ast.literal_eval
+        try:
+            import ast
+            parsed = ast.literal_eval(dict_str)
+            if isinstance(parsed, dict):
+                return {str(k): str(v) for k, v in parsed.items()}
+        except Exception:
+            pass
+    return {}
+
+
+def _parse_interface_tasks(data: dict) -> dict[str, str]:
+    """从 MaaFramework interface.json 解析任务列表。
+
+    标准结构: {"task": [{"name": "Daily", "entry": "Daily"}, ...], ...}
+    返回 {"Daily": "", ...} 格式（MaaFramework 任务无额外参数）。
+    """
+    tasks: dict[str, str] = {}
+    task_list = data.get("task", [])
+    if isinstance(task_list, list):
+        for item in task_list:
+            if isinstance(item, dict):
+                name = item.get("name") or item.get("entry", "")
+                if name:
+                    tasks[name] = ""
+    return tasks
+
+
+def _guess_process_names(repo_path: Path) -> list[str]:
+    """根据仓库名和常见命名模式猜测游戏进程名。
+
+    这只是一个启发式猜测，最终由用户在确认窗口修正。
+    """
+    candidates: list[str] = []
+    repo_name = repo_path.name.lower()
+
+    # 常见 exe 模式映射
+    common_names = {
+        "gf2": ["GF2_Exilium.exe"],
+        "wuthering": ["Client-Win64-Shipping.exe"],
+        "endfield": ["Endfield.exe"],
+        "nte": ["NTEGame.exe"],
+        "snowbreak": ["SeasunGame.exe"],
+        "doro": [],
+    }
+
+    for key, names in common_names.items():
+        if key in repo_name:
+            candidates.extend(names)
+            break
+
+    return candidates
+
+
+# ---------------------------------------------------------------------------
+# 6) 确认对话框（Tkinter）
+# ---------------------------------------------------------------------------
+@dataclass
+class GameWizardConfig:
+    """向导收集的完整游戏配置，供对话框编辑。"""
+    game_id: str = ""
+    name: str = ""
+    path: str = ""
+    start_type: str = "auto"
+    launch_file: str = ""
+    launch_args: str = ""
+    task_profiles: dict = field(default_factory=dict)
+    default_task: str = ""
+    concurrent_group: str = "客户端（并行）"
+    close_game_after: bool = False
+    game_process_names: str = ""  # 逗号分隔字符串（对话框用）
+    github_repo: str = ""
+    bili_uid: str = ""
+    update_exclude: str = ""      # 逗号分隔字符串（对话框用）
+    tracking_only: bool = False   # 仅追踪B站，不参与调度
+
+
+class AddGameDialog(tk.Toplevel):
+    """添加游戏的确认/编辑对话框。
+
+    展示所有推断字段的可编辑表单，用户确认后返回配置。
+    支持两种模式：
+    - 完整模式：所有字段可编辑（克隆脚本 + 调度配置）
+    - 仅追踪模式（tracking_only=True）：仅游戏ID/名/B站UID，简化表单
+    """
+
+    def __init__(self, parent: tk.Tk, config: GameWizardConfig):
+        super().__init__(parent)
+        self.config = config
+        self.result: Optional[GameWizardConfig] = None  # None=取消
+        self._tracking_only = config.tracking_only
+
+        mode_label = "仅追踪B站" if self._tracking_only else "添加游戏"
+        self.title(f"{mode_label}：{config.name}")
+        self.geometry("550x250" if self._tracking_only else "550x580")
+        self.resizable(True, True)
+        self.transient(parent)
+        self.grab_set()
+
+        self._build_ui()
+        self._populate()
+
+        # 居中
+        self.update_idletasks()
+        w, h = self.winfo_width(), self.winfo_height()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"+{(sw-w)//2}+{(sh-h)//2}")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
+    # ---- UI 构建 ----
+    def _build_ui(self) -> None:
+        """构建表单界面。tracking_only 模式仅显示基本字段 + B站UID。"""
+        # 可滚动画布
+        canvas = tk.Canvas(self, borderwidth=0, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self, orient="vertical", command=canvas.yview)
+        self._scroll_frame = ttk.Frame(canvas)
+
+        self._scroll_frame.bind(
+            "<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        canvas.create_window((0, 0), window=self._scroll_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        # 鼠标滚轮绑定
+        def _on_mousewheel(event):
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        frame = self._scroll_frame
+        frame.columnconfigure(1, weight=1)
+        row = 0
+
+        if self._tracking_only:
+            self._build_tracking_ui(frame, row)
+        else:
+            self._build_full_ui(frame, row)
+
+    def _build_tracking_ui(self, frame: ttk.Frame, row: int) -> None:
+        """仅追踪B站模式：简化表单。"""
+        # 说明文字
+        ttk.Label(
+            frame, text="仅追踪B站官号动态，不参与脚本调度",
+            font=("Microsoft YaHei UI", 9), foreground="gray",
+        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(4, 8))
+        row += 1
+
+        self._add_labeled_entry(frame, row, "游戏ID:", "game_id"); row += 1
+        self._add_labeled_entry(frame, row, "游戏名:", "name"); row += 1
+        self._add_labeled_entry(frame, row, "B站UID:", "bili_uid",
+                                placeholder="B站空间 URL 中 space.bilibili.com/ 后的数字"); row += 1
+
+        # 分隔线
+        ttk.Separator(frame, orient="horizontal").grid(
+            row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=10)
+        row += 1
+
+        # 隐藏字段（自动填充，不展示）
+        self._hidden_fields = {}
+
+        # ---- 按钮 ----
+        btn_frame = ttk.Frame(frame)
+        btn_frame.grid(row=row, column=0, columnspan=2, pady=12)
+        ttk.Button(btn_frame, text="取消", command=self._on_cancel).pack(side="left", padx=6)
+        ttk.Button(btn_frame, text="✓ 确认添加", command=self._on_confirm).pack(side="left", padx=6)
+
+    def _build_full_ui(self, frame: ttk.Frame, row: int) -> None:
+        """完整模式：所有字段可编辑。"""
+
+        # ---- 基本字段 ----
+        self._add_labeled_entry(frame, row, "游戏ID:", "game_id"); row += 1
+        self._add_labeled_entry(frame, row, "游戏名:", "name"); row += 1
+        self._add_labeled_entry(frame, row, "脚本路径:", "path", state="readonly"); row += 1
+
+        # 启动方式（下拉）
+        self._add_labeled_combo(frame, row, "启动方式:", "start_type",
+                                ["auto", "gui"]); row += 1
+        self._add_labeled_entry(frame, row, "启动文件:", "launch_file"); row += 1
+        self._add_labeled_entry(frame, row, "启动参数:", "launch_args"); row += 1
+
+        # 并发分组（下拉）
+        self._add_labeled_combo(frame, row, "并发分组:", "concurrent_group",
+                                CONCURRENT_GROUPS); row += 1
+
+        # 关游戏开关 + 进程名
+        close_frame = ttk.Frame(frame)
+        close_frame.grid(row=row, column=0, columnspan=2, sticky="ew", pady=2)
+        self._close_var = tk.BooleanVar()
+        self._close_cb = ttk.Checkbutton(close_frame, text="完成后关闭游戏进程",
+                                          variable=self._close_var)
+        self._close_cb.pack(side="left")
+        row += 1
+
+        self._add_labeled_entry(frame, row, "游戏进程名:", "game_process_names",
+                                placeholder="逗号分隔, 如 GF2_Exilium.exe"); row += 1
+
+        # 默认任务
+        self._add_labeled_entry(frame, row, "默认任务:", "default_task"); row += 1
+
+        # 任务配置（多行）
+        ttk.Label(frame, text="任务配置:").grid(row=row, column=0, sticky="ne", padx=(10, 6), pady=4)
+        self._task_text = tk.Text(frame, height=4, width=40, wrap=tk.WORD)
+        self._task_text.grid(row=row, column=1, sticky="ew", padx=(0, 10), pady=4)
+        row += 1
+
+        # GitHub 仓库
+        self._add_labeled_entry(frame, row, "GitHub仓库:", "github_repo",
+                                placeholder="owner/repo"); row += 1
+
+        # B站 UID
+        self._add_labeled_entry(frame, row, "B站UID:", "bili_uid"); row += 1
+
+        # 更新排除
+        self._add_labeled_entry(frame, row, "更新排除:", "update_exclude",
+                                placeholder="逗号分隔, 如 configs/, 启动.bat"); row += 1
+
+        # ---- 按钮 ----
+        btn_frame = ttk.Frame(frame)
+        btn_frame.grid(row=row, column=0, columnspan=2, pady=12)
+        ttk.Button(btn_frame, text="取消", command=self._on_cancel).pack(side="left", padx=6)
+        ttk.Button(btn_frame, text="✓ 确认添加", command=self._on_confirm).pack(side="left", padx=6)
+
+    def _add_labeled_entry(self, parent: ttk.Frame, row: int, label: str,
+                           attr: str, state: str = "normal", placeholder: str = ""):
+        """添加带标签的输入框。"""
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="e", padx=(10, 6), pady=2)
+        var = tk.StringVar()
+        entry = ttk.Entry(parent, textvariable=var, state=state)
+        entry.grid(row=row, column=1, sticky="ew", padx=(0, 10), pady=2)
+        setattr(self, f"_{attr}_var", var)
+
+    def _add_labeled_combo(self, parent: ttk.Frame, row: int, label: str,
+                           attr: str, values: list[str]):
+        """添加带标签的下拉框。"""
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="e", padx=(10, 6), pady=2)
+        var = tk.StringVar()
+        combo = ttk.Combobox(parent, textvariable=var, values=values, state="readonly")
+        combo.grid(row=row, column=1, sticky="ew", padx=(0, 10), pady=2)
+        setattr(self, f"_{attr}_var", var)
+
+    # ---- 数据加载 / 收集 ----
+    def _populate(self) -> None:
+        """将配置值填充到表单。tracking_only 模式仅填充基本字段。"""
+        c = self.config
+        if self._tracking_only:
+            self._set("game_id", c.game_id)
+            self._set("name", c.name)
+            self._set("bili_uid", c.bili_uid)
+            return
+
+        self._set("game_id", c.game_id)
+        self._set("name", c.name)
+        self._set("path", c.path)
+        self._set("start_type", c.start_type)
+        self._set("launch_file", c.launch_file)
+        self._set("launch_args", c.launch_args)
+        self._set("concurrent_group", c.concurrent_group)
+        self._close_var.set(c.close_game_after)
+        self._set("game_process_names", c.game_process_names)
+        self._set("default_task", c.default_task)
+        self._set("github_repo", c.github_repo)
+        self._set("bili_uid", c.bili_uid)
+        self._set("update_exclude", c.update_exclude)
+
+        # 任务配置文本
+        task_lines = []
+        for task_name, task_args in c.task_profiles.items():
+            task_lines.append(f"{task_name}: {task_args}")
+        self._task_text.insert("1.0", "\n".join(task_lines))
+
+    def _set(self, attr: str, value):
+        """安全设置 StringVar 值。"""
+        var = getattr(self, f"_{attr}_var", None)
+        if var:
+            var.set(str(value) if value else "")
+
+    def _get(self, attr: str) -> str:
+        """安全获取 StringVar 值。"""
+        var = getattr(self, f"_{attr}_var", None)
+        return var.get().strip() if var else ""
+
+    def _collect(self) -> GameWizardConfig:
+        """从表单收集最终配置。"""
+        c = GameWizardConfig()
+        c.tracking_only = self._tracking_only
+
+        if self._tracking_only:
+            # 仅追踪：只收集基本字段
+            c.game_id = self._get("game_id")
+            c.name = self._get("name")
+            c.bili_uid = self._get("bili_uid")
+            # 自动填充隐藏字段
+            c.start_type = "auto"
+            c.concurrent_group = "客户端（并行）"
+            c.enabled = False
+            return c
+
+        c.game_id = self._get("game_id")
+        c.name = self._get("name")
+        c.path = self._get("path")
+        c.start_type = self._get("start_type")
+        c.launch_file = self._get("launch_file")
+        c.launch_args = self._get("launch_args")
+        c.concurrent_group = self._get("concurrent_group")
+        c.close_game_after = self._close_var.get()
+        c.game_process_names = self._get("game_process_names")
+        c.default_task = self._get("default_task")
+        c.github_repo = self._get("github_repo")
+        c.bili_uid = self._get("bili_uid")
+        c.update_exclude = self._get("update_exclude")
+
+        # 解析任务配置
+        c.task_profiles = _parse_task_text(self._task_text.get("1.0", "end-1c"))
+
+        return c
+
+    # ---- 事件处理 ----
+    def _on_confirm(self) -> None:
+        """确认添加：校验必填字段，存储结果并关闭。"""
+        config = self._collect()
+
+        # 通用校验
+        if not config.game_id:
+            messagebox.showwarning("缺少字段", "请输入游戏ID", parent=self)
+            return
+        if not config.name:
+            messagebox.showwarning("缺少字段", "请输入游戏名", parent=self)
+            return
+
+        if self._tracking_only:
+            # 仅追踪：只需要 B站 UID
+            if not config.bili_uid:
+                messagebox.showwarning("缺少字段", "请输入B站UID", parent=self)
+                return
+        else:
+            # 完整模式：需要 GitHub 仓库
+            if not config.github_repo or "/" not in config.github_repo:
+                messagebox.showwarning("缺少字段",
+                                        "请输入有效的 GitHub 仓库 (owner/repo)", parent=self)
+                return
+
+        self.result = config
+        self.destroy()
+
+    def _on_cancel(self) -> None:
+        """取消：result 保持 None。"""
+        self.result = None
+        self.destroy()
+
+
+def _parse_task_text(text: str) -> dict[str, str]:
+    """解析任务配置文本。
+
+    格式: 每行 "任务名: 参数" 或 "任务名"
+    """
+    tasks: dict[str, str] = {}
+    for line in text.strip().split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if ":" in line:
+            name, _, args = line.partition(":")
+            tasks[name.strip()] = args.strip()
+        else:
+            tasks[line] = ""
+    return tasks
+
+
+# ---------------------------------------------------------------------------
+# 7) 配置写入
+# ---------------------------------------------------------------------------
+def generate_game_id(name: str) -> str:
+    """根据中文名生成英文 game_id。
+
+    优先查注册表 → github_repo 推断；降级为拼音首字母简写。
+    """
+    # 查注册表看是否有已知映射
+    registry = load_registry()
+    for game_name, cfg in registry.get("games", {}).items():
+        if game_name == name:
+            # 从 github_repo 推断 id（取 repo 名）
+            repo = cfg.get("github_repo", "")
+            if repo:
+                return repo.split("/")[-1].replace("ok-", "").replace("MAA_", "").lower()
+            # tracking_only 游戏可能在 bili_tracker.json 中有 id
+            # 尝试从注册表 key 生成简单 slug
+            break
+
+    # 降级：取中文名首字母拼音简写（简单实现）
+    # 常见游戏名缩写映射
+    known_slugs = {
+        "棕色尘埃2": "bd2",
+        "星塔旅人": "xingta",
+        "胜利女神": "doro",
+    }
+    if name in known_slugs:
+        return known_slugs[name]
+
+    # 通用 fallback: 保留英文/数字，中文部分生成安全 slug
+    cleaned = name.strip().lower()
+    # 如果有英文字母/数字，保留它们
+    import re as _re
+    alpha_num = _re.sub(r'[^a-z0-9]', '', cleaned)
+    if alpha_num:
+        return alpha_num[:30]
+    # 纯中文：用拼音首字母（pypinyin 可选依赖）
+    try:
+        from pypinyin import pinyin, Style
+        initials = ''.join([item[0][0] for item in pinyin(name, style=Style.FIRST_LETTER)])
+        if initials:
+            return initials.lower()[:30]
+    except ImportError:
+        pass
+    # 最后降级
+    return "new-game"
+
+
+def write_game_config(result: GameWizardConfig) -> tuple[bool, str]:
+    """将确认后的配置写入 games.json 和 bili_tracker.json。
+
+    Returns:
+        (success, message)
+    """
+    # --- 写入 games.json ---
+    try:
+        existing_games: list[dict] = []
+        if GAMES_CONFIG_PATH.exists():
+            existing_games = json.loads(GAMES_CONFIG_PATH.read_text(encoding="utf-8"))
+
+        # 冲突检测
+        for g in existing_games:
+            if g.get("id") == result.game_id:
+                return False, f"游戏 ID '{result.game_id}' 已存在"
+            if g.get("name") == result.name:
+                return False, f"游戏名 '{result.name}' 已存在"
+
+        # 计算 daily_order
+        max_order = max((g.get("daily_order", 0) for g in existing_games), default=0)
+
+        # 解析逗号分隔的列表字段
+        process_names = [n.strip() for n in result.game_process_names.split(",") if n.strip()]
+        exclude_list = [n.strip() for n in result.update_exclude.split(",") if n.strip()]
+
+        # 构建新条目
+        new_entry = {
+            "id": result.game_id,
+            "name": result.name,
+            "path": result.path if not result.tracking_only else "C:/dummy/" + result.game_id,
+            "start_type": result.start_type if not result.tracking_only else "auto",
+            "launch_file": result.launch_file,
+            "launch_args": result.launch_args,
+            "task_profiles": result.task_profiles,
+            "default_task": result.default_task,
+            "daily_order": max_order + 1,
+            "enabled": not result.tracking_only,   # tracking_only 默认不启用
+            "tracking_only": result.tracking_only,
+            "close_game_after": result.close_game_after,
+            "game_process_names": process_names,
+            "concurrent_group": result.concurrent_group,
+            "pre_launch": "",
+            "exclusive": False,
+            "github_repo": result.github_repo,
+            "update_exclude": exclude_list,
+            "batch_group": "",
+        }
+
+        existing_games.append(new_entry)
+        GAMES_CONFIG_PATH.write_text(
+            json.dumps(existing_games, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        return False, f"写入 games.json 失败: {exc}"
+
+    # --- 写入 bili_tracker.json ---
+    if result.bili_uid:
+        try:
+            # 清理 UID 字符串（去掉空格、换行等）
+            uid_str = result.bili_uid.strip()
+            uid_int = int(uid_str)
+        except (ValueError, TypeError):
+            print(f"[GameWizard] 警告: B站UID '{result.bili_uid}' 无法转为整数，跳过 bili_tracker 写入")
+            return True, f"games.json 已写入，但 B站UID 格式无效，请手动添加: {result.bili_uid}"
+
+        try:
+            bili_data: dict = {"games": {}, "events": {}, "cache": {}}
+            if BILI_CONFIG_PATH.exists():
+                raw = BILI_CONFIG_PATH.read_text(encoding="utf-8")
+                if raw.strip():
+                    bili_data = json.loads(raw)
+
+            bili_games = bili_data.setdefault("games", {})
+            bili_games[result.game_id] = {
+                "uid": uid_int,
+                "name": result.name,
+            }
+
+            BILI_CONFIG_PATH.write_text(
+                json.dumps(bili_data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            print(f"[GameWizard] bili_tracker.json 已更新: {result.game_id} (uid={uid_int})")
+        except Exception as exc:
+            print(f"[GameWizard] bili_tracker.json 写入异常: {exc}")
+            return True, f"games.json 已写入，但 bili_tracker.json 更新失败: {exc}"
+
+    return True, f"游戏 '{result.name}' 添加成功！"
+
+
+# ---------------------------------------------------------------------------
+# 8) 仅追踪B站向导入口（快捷路径）
+# ---------------------------------------------------------------------------
+def run_tracking_wizard(parent: tk.Tk, game_name: str, log_callback=None) -> Optional[str]:
+    """仅追踪B站官号的快捷添加向导。
+
+    跳过克隆、安装依赖、仓库扫描等步骤，直接输入 B站UID → 确认 → 写入配置。
+
+    Args:
+        parent: 父 Tkinter 窗口
+        game_name: 用户输入的游戏中文名
+        log_callback: 日志回调 (message: str) -> None
+
+    Returns:
+        成功消息字符串，取消或失败时返回 None。
+    """
+    def _log(msg: str) -> None:
+        if log_callback:
+            log_callback(msg)
+        print(f"[GameWizard] {msg}")
+
+    _log(f"===== 仅追踪向导: {game_name} =====")
+
+    # Step 1: 查注册表获取已知 B站UID（可选）
+    bili_uid = ""
+    game_id = generate_game_id(game_name)
+    registry_hits = search_registry(game_name)
+    if registry_hits:
+        hit_name, hit_config = registry_hits[0]
+        bili_uid = str(hit_config.get("bili_uid", ""))
+        # 从注册表获取已知 game_id
+        game_id = generate_game_id(hit_name)
+        if hit_config.get("tracking_only") and hit_config.get("id"):
+            # 用注册表中已有的 id
+            pass
+        _log(f"注册表命中: {hit_name}" + (f" (B站UID: {bili_uid})" if bili_uid else ""))
+
+    # Step 2: 弹确认窗（仅追踪模式）
+    wizard_config = GameWizardConfig(
+        game_id=game_id,
+        name=game_name,
+        bili_uid=bili_uid,
+        tracking_only=True,
+        path="",
+        concurrent_group="客户端（并行）",
+    )
+
+    dialog = AddGameDialog(parent, wizard_config)
+    parent.wait_window(dialog)
+
+    if dialog.result is None:
+        _log("用户取消添加")
+        return None
+
+    # Step 3: 写入配置
+    ok, write_msg = write_game_config(dialog.result)
+    if ok:
+        _log(f"✓ {write_msg}")
+        return write_msg
+    else:
+        _log(f"✗ {write_msg}")
+        messagebox.showerror("写入失败", write_msg)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 9) 主向导入口（完整模式）
+# ---------------------------------------------------------------------------
+def run_wizard(parent: tk.Tk, game_name: str, log_callback=None) -> Optional[str]:
+    """运行完整的添加游戏向导。
+
+    流程：查注册表 → 选仓库 → 克隆 → 安装依赖 → 扫描 → 确认窗 → 写入配置。
+
+    Args:
+        parent: 父 Tkinter 窗口
+        game_name: 用户输入的游戏中文名
+        log_callback: 日志回调 (message: str) -> None
+
+    Returns:
+        成功消息字符串，取消或失败时返回 None。
+    """
+    def _log(msg: str) -> None:
+        if log_callback:
+            log_callback(msg)
+        print(f"[GameWizard] {msg}")
+
+    _log(f"===== 添加游戏向导: {game_name} =====")
+
+    # Step 1: 查注册表
+    registry_hits = search_registry(game_name)
+    github_repo = ""
+    registry_config: dict = {}
+
+    if registry_hits:
+        # 取第一个匹配
+        hit_name, hit_config = registry_hits[0]
+        github_repo = hit_config.get("github_repo", "")
+        registry_config = hit_config
+        _log(f"注册表命中: {hit_name}" + (f" → {github_repo}" if github_repo else " (无 GitHub 仓库)"))
+    else:
+        _log(f"注册表未命中 '{game_name}'，尝试 GitHub 搜索...")
+        github_results = search_github(game_name)
+        if not github_results:
+            _log("GitHub 搜索无结果")
+            messagebox.showinfo("未找到", f"未找到 '{game_name}' 的 GitHub 仓库，请手动配置。")
+            return None
+
+        # 弹选择框
+        choice = _choose_repo(parent, github_results)
+        if not choice:
+            _log("用户取消仓库选择")
+            return None
+        github_repo = choice
+
+    # Step 2: 克隆
+    if not github_repo:
+        # 无 GitHub 仓库（如仅追踪游戏），跳过克隆
+        _log("无 GitHub 仓库，跳过克隆步骤")
+        # 使用注册表配置直接进入确认
+        repo_path = None
+    else:
+        repo_path, clone_msg = clone_repo(github_repo, log_callback=_log)
+        if repo_path is None:
+            messagebox.showerror("克隆失败", clone_msg)
+            return None
+
+        # Step 2.5: 安装依赖
+        if repo_path:
+            ok, install_msg = install_requirements(repo_path, log_callback=_log)
+            if not ok:
+                _log(f"⚠ 依赖安装警告: {install_msg}")
+                # 不阻塞流程，继续
+
+    # Step 3: 扫描推断
+    if repo_path and repo_path.exists():
+        game_type = detect_game_type(repo_path)
+        _log(f"检测到游戏类型: {game_type}")
+        scanned = scan_repo_config(repo_path, game_type)
+    else:
+        game_type = "unknown"
+        scanned = {}
+
+    # Step 4: 合并配置
+    wizard_config = GameWizardConfig()
+
+    # 从注册表合并（优先级：注册表 > 扫描推断）
+    if registry_config:
+        wizard_config.name = game_name
+        wizard_config.game_id = registry_config.get("id", generate_game_id(game_name))
+        wizard_config.github_repo = registry_config.get("github_repo", "")
+        wizard_config.concurrent_group = registry_config.get("concurrent_group", "客户端（并行）")
+        wizard_config.close_game_after = registry_config.get("close_game_after", False)
+        wizard_config.game_process_names = ", ".join(registry_config.get("game_process_names", []))
+        wizard_config.task_profiles = registry_config.get("task_profiles", {})
+        wizard_config.default_task = registry_config.get("default_task", "")
+        wizard_config.update_exclude = ", ".join(registry_config.get("update_exclude", []))
+        wizard_config.bili_uid = str(registry_config.get("bili_uid", ""))
+        wizard_config.start_type = registry_config.get("start_type", "auto")
+        wizard_config.launch_file = registry_config.get("launch_file", "")
+        wizard_config.launch_args = registry_config.get("launch_args", "")
+    else:
+        wizard_config.name = game_name
+        wizard_config.game_id = generate_game_id(game_name)
+        wizard_config.github_repo = github_repo
+
+    # 扫描推断补充（不覆盖注册表已设置的字段）
+    if scanned:
+        if not wizard_config.path:
+            wizard_config.path = scanned.get("path", "")
+        if not wizard_config.start_type:
+            wizard_config.start_type = scanned.get("start_type", "auto")
+        if not wizard_config.launch_file:
+            wizard_config.launch_file = scanned.get("launch_file", "")
+        if not wizard_config.launch_args:
+            wizard_config.launch_args = scanned.get("launch_args", "")
+        if not wizard_config.task_profiles:
+            wizard_config.task_profiles = scanned.get("task_profiles", {})
+        if not wizard_config.default_task:
+            wizard_config.default_task = scanned.get("default_task", "")
+        if not wizard_config.game_process_names:
+            wizard_config.game_process_names = ", ".join(scanned.get("game_process_names", []))
+
+    # 确保 path 有值
+    if not wizard_config.path and repo_path:
+        wizard_config.path = str(repo_path)
+
+    # Step 5: 确认对话框
+    dialog = AddGameDialog(parent, wizard_config)
+    parent.wait_window(dialog)
+
+    if dialog.result is None:
+        _log("用户取消添加")
+        return None
+
+    # Step 6: 写入配置
+    ok, write_msg = write_game_config(dialog.result)
+    if ok:
+        _log(f"✓ {write_msg}")
+        return write_msg
+    else:
+        _log(f"✗ {write_msg}")
+        messagebox.showerror("写入失败", write_msg)
+        return None
+
+
+def _choose_repo(parent: tk.Tk, repos: list[dict]) -> Optional[str]:
+    """弹出仓库选择对话框。
+
+    Returns 选中的 full_name (owner/repo)，或 None。
+    """
+    dialog = tk.Toplevel(parent)
+    dialog.title("选择 GitHub 仓库")
+    dialog.geometry("500x350")
+    dialog.transient(parent)
+    dialog.grab_set()
+
+    ttk.Label(dialog, text="请选择脚本仓库:", font=("Microsoft YaHei UI", 11)).pack(pady=8)
+
+    # 列表
+    list_frame = ttk.Frame(dialog)
+    list_frame.pack(fill="both", expand=True, padx=12, pady=4)
+
+    tree = ttk.Treeview(list_frame, columns=("stars", "desc"), show="headings", height=10)
+    tree.heading("#0", text="仓库")
+    tree.heading("stars", text="⭐")
+    tree.heading("desc", text="描述")
+    tree.column("#0", width=200)
+    tree.column("stars", width=50, anchor="center")
+    tree.column("desc", width=200)
+
+    scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=scrollbar.set)
+
+    for r in repos:
+        tree.insert("", "end",
+                     text=r.get("full_name", ""),
+                     values=(r.get("stars", 0), r.get("description", "")))
+
+    tree.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    # 按钮
+    result: list[Optional[str]] = [None]
+
+    def _on_ok():
+        sel = tree.selection()
+        if sel:
+            result[0] = tree.item(sel[0], "text")
+        dialog.destroy()
+
+    def _on_cancel():
+        result[0] = None
+        dialog.destroy()
+
+    btn_frame = ttk.Frame(dialog)
+    btn_frame.pack(pady=10)
+    ttk.Button(btn_frame, text="取消", command=_on_cancel).pack(side="left", padx=6)
+    ttk.Button(btn_frame, text="✓ 选择此仓库", command=_on_ok).pack(side="left", padx=6)
+
+    # 双击选择
+    tree.bind("<Double-1>", lambda e: _on_ok())
+
+    # 居中
+    dialog.update_idletasks()
+    w, h = dialog.winfo_width(), dialog.winfo_height()
+    sw, sh = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
+    dialog.geometry(f"+{(sw-w)//2}+{(sh-h)//2}")
+
+    parent.wait_window(dialog)
+    return result[0]
+
+
+# ---------------------------------------------------------------------------
+# 10) 删除游戏配置（仅删总控台引用，不删脚本资源）
+# ---------------------------------------------------------------------------
+def remove_game_config(game_id: str) -> tuple[bool, str]:
+    """从所有配置文件中移除指定游戏的引用。
+
+    删除范围：games.json / bili_tracker.json（games + events）/ state.json
+    不删除：auto_mobilegame/ 下的实际脚本文件夹
+
+    Args:
+        game_id: 游戏唯一标识（如 "wuthering-waves"）
+
+    Returns:
+        (success, message)
+    """
+    removed_from: list[str] = []
+
+    # --- 1) 从 games.json 删除 ---
+    try:
+        if GAMES_CONFIG_PATH.exists():
+            games = json.loads(GAMES_CONFIG_PATH.read_text(encoding="utf-8"))
+            before = len(games)
+            games = [g for g in games if g.get("id") != game_id]
+            after = len(games)
+            if after < before:
+                GAMES_CONFIG_PATH.write_text(
+                    json.dumps(games, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                removed_from.append(f"games.json ({before}→{after})")
+            else:
+                return False, f"游戏 '{game_id}' 在 games.json 中不存在"
+    except Exception as exc:
+        return False, f"读取 games.json 失败: {exc}"
+
+    # --- 2) 从 bili_tracker.json 删除 ---
+    try:
+        if BILI_CONFIG_PATH.exists():
+            raw = BILI_CONFIG_PATH.read_text(encoding="utf-8")
+            if raw.strip():
+                bili_data = json.loads(raw)
+
+                # 删除 games 中的条目
+                bili_games = bili_data.get("games", {})
+                if game_id in bili_games:
+                    del bili_games[game_id]
+                    removed_from.append("bili_tracker.json (games)")
+
+                # 删除 events 中的条目
+                bili_events = bili_data.get("events", {})
+                if game_id in bili_events:
+                    del bili_events[game_id]
+                    removed_from.append("bili_tracker.json (events)")
+
+                BILI_CONFIG_PATH.write_text(
+                    json.dumps(bili_data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+    except Exception as exc:
+        print(f"[GameWizard] bili_tracker.json 清理异常: {exc}")
+        # 非致命，继续
+
+    # --- 3) 从 state.json 删除勾选状态 ---
+    try:
+        state_path = CONFIG_DIR / "state.json"
+        if state_path.exists():
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            checked = state.get("checked_game_ids", [])
+            if game_id in checked:
+                checked.remove(game_id)
+                state["checked_game_ids"] = checked
+                state_path.write_text(
+                    json.dumps(state, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                removed_from.append("state.json (checked)")
+    except Exception as exc:
+        print(f"[GameWizard] state.json 清理异常: {exc}")
+
+    detail = ", ".join(removed_from) if removed_from else "无变更"
+    print(f"[GameWizard] 已删除游戏 '{game_id}': {detail}")
+    return True, f"已删除 '{game_id}'（{detail}）"

@@ -1,0 +1,73 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+.venv/
+venv/
+
+# Logs
+logs/
+*.log
+launcher.log
+
+# Screenshots & debug
+screenshots/
+debug/
+
+# Game script configs (retained locally, not versioned)
+auto_mobilegame/**/config/
+auto_mobilegame/**/configs/
+
+# Embedded Python runtimes (bloat)
+auto_mobilegame/**/python/
+
+# Embedded game script repos (upstream clones, managed by updater)
+auto_mobilegame/endfield/
+auto_mobilegame/gf2/
+auto_mobilegame/wuthering-waves/
+
+# Browser caches / crashdumps / webview data
+auto_mobilegame/**/cache/
+auto_mobilegame/**/Crashpad/
+auto_mobilegame/**/webview_data/
+auto_mobilegame/**/EBWebView/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Git
+*.orig
+
+# Local application data and user-specific automation content
+config/
+macros/
+outputs/
+work/
+auto_mobilegame/
+
+# Local Codex and analysis workspace metadata
+.agents/
+.codex/
+.reasonix/
+
+# Test and coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local environment and secret files
+.env
+.env.*
+*.local.json
+*.secret
+*.pem
+*.key

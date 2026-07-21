@@ -1,0 +1,337 @@
+"""Process lifecycle management: launch, monitor, and kill game processes.
+
+Uses Windows kernel32/psapi via ctypes to avoid any third-party deps.
+"""
+import ctypes
+from ctypes import wintypes
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Optional
+
+kernel32 = ctypes.windll.kernel32
+
+TH32CS_SNAPPROCESS = 0x00000002
+PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_INFORMATION = 0x0400
+
+
+class PROCESSENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(wintypes.ULONG)),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", ctypes.c_char * 260),
+    ]
+
+
+MUMU_PROCESS_PREFIXES = ["mumu", "MuMu"]
+
+
+def kill_game_processes(process_names: list[str]) -> list[str]:
+    """Terminate all processes whose exe name matches any in process_names.
+
+    Returns list of process names that were successfully terminated.
+    """
+    if not process_names:
+        return []
+    killed = []
+    lookup = {name.lower() for name in process_names}
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == -1:
+        return killed
+    entry = PROCESSENTRY32()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+    if not kernel32.Process32First(snapshot, ctypes.byref(entry)):
+        kernel32.CloseHandle(snapshot)
+        return killed
+    while True:
+        exe_name = entry.szExeFile.decode("utf-8", errors="replace").lower()
+        if exe_name in lookup:
+            pid = entry.th32ProcessID
+            try:
+                h = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                if h:
+                    kernel32.TerminateProcess(h, 0)
+                    kernel32.CloseHandle(h)
+                    killed.append(exe_name)
+            except Exception:
+                pass
+        if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
+            break
+    kernel32.CloseHandle(snapshot)
+    return killed
+
+
+def _enable_debug_privilege() -> None:
+    """Enable SeDebugPrivilege for the current process.
+
+    This allows TerminateProcess to kill SYSTEM-level processes
+    such as MuMuRemoteBackend.exe and MuMuRemoteService.exe.
+    """
+    import ctypes
+    from ctypes import wintypes
+    advapi32 = ctypes.windll.advapi32
+    TOKEN_ADJUST_PRIVILEGES = 0x0020
+    TOKEN_QUERY = 0x0008
+    SE_PRIVILEGE_ENABLED = 0x00000002
+    # Get current process token
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(),
+                                      TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                                      ctypes.byref(token)):
+        return
+    # Look up SeDebugPrivilege LUID
+    luid = ctypes.c_ulonglong()
+    if not advapi32.LookupPrivilegeValueW(None, "SeDebugPrivilege", ctypes.byref(luid)):
+        kernel32.CloseHandle(token)
+        return
+    # Enable the privilege
+    class LUID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Luid", ctypes.c_ulonglong), ("Attributes", wintypes.DWORD)]
+    class TOKEN_PRIVILEGES(ctypes.Structure):
+        _fields_ = [("PrivilegeCount", wintypes.DWORD),
+                     ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+    tp = TOKEN_PRIVILEGES()
+    tp.PrivilegeCount = 1
+    tp.Privileges[0].Luid = luid.value
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+    advapi32.AdjustTokenPrivileges(token, False, ctypes.byref(tp), 0, None, None)
+    kernel32.CloseHandle(token)
+
+
+def kill_processes_by_prefixes(prefixes: list[str]) -> list[str]:
+    """Terminate all processes whose exe name starts with any prefix (case-insensitive).
+
+    Enables SeDebugPrivilege to kill SYSTEM-level processes (e.g. MuMu services).
+    Returns list of process names that were successfully terminated.
+    """
+    if not prefixes:
+        return []
+
+    # Enable SeDebugPrivilege so we can terminate SYSTEM-level processes
+    _enable_debug_privilege()
+
+    # Collect all PIDs first (we'll try taskkill fallback for stubborn ones)
+    stubborn_pids: list[int] = []
+
+    killed = []
+    lower_prefixes = [p.lower() for p in prefixes]
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == -1:
+        return killed
+    entry = PROCESSENTRY32()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+    if not kernel32.Process32First(snapshot, ctypes.byref(entry)):
+        kernel32.CloseHandle(snapshot)
+        return killed
+    while True:
+        exe_name = entry.szExeFile.decode("utf-8", errors="replace").lower()
+        if any(exe_name.startswith(p) for p in lower_prefixes):
+            pid = entry.th32ProcessID
+            try:
+                h = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                if h:
+                    kernel32.TerminateProcess(h, 0)
+                    kernel32.CloseHandle(h)
+                    killed.append(exe_name)
+                else:
+                    stubborn_pids.append(pid)
+            except Exception:
+                stubborn_pids.append(pid)
+        if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
+            break
+    kernel32.CloseHandle(snapshot)
+
+    # Fallback: use taskkill for stubborn SYSTEM-level processes
+    for pid in stubborn_pids:
+        try:
+            subprocess.run(
+                ['taskkill', '/F', '/PID', str(pid)],
+                capture_output=True, creationflags=0x08000000  # CREATE_NO_WINDOW
+            )
+            killed.append(f'PID:{pid}')
+        except Exception:
+            pass
+
+    return killed
+
+
+def kill_mumu() -> list[str]:
+    """Kill all MuMu Player emulator processes (any MuMu*.exe / mumu*.exe).
+
+    Returns list of process names that were terminated.
+    """
+    return kill_processes_by_prefixes(MUMU_PROCESS_PREFIXES)
+
+
+def is_mumu_running() -> bool:
+    """Check if any MuMu Player emulator process is currently running."""
+    for prefix in MUMU_PROCESS_PREFIXES:
+        lookup = prefix.lower()
+        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snapshot == -1:
+            continue
+        entry = PROCESSENTRY32()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+        if not kernel32.Process32First(snapshot, ctypes.byref(entry)):
+            kernel32.CloseHandle(snapshot)
+            continue
+        found = False
+        while True:
+            exe = entry.szExeFile.decode("utf-8", errors="replace").lower()
+            if exe.startswith(lookup):
+                found = True
+                break
+            if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
+                break
+        kernel32.CloseHandle(snapshot)
+        if found:
+            return True
+    return False
+
+
+def is_process_running(process_name: str) -> bool:
+    """Check if a process with the given exe name is currently running."""
+    lookup = process_name.lower()
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == -1:
+        return False
+    entry = PROCESSENTRY32()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+    if not kernel32.Process32First(snapshot, ctypes.byref(entry)):
+        kernel32.CloseHandle(snapshot)
+        return False
+    found = False
+    while True:
+        if entry.szExeFile.decode("utf-8", errors="replace").lower() == lookup:
+            found = True
+            break
+        if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
+            break
+    kernel32.CloseHandle(snapshot)
+    return found
+
+
+def find_launch_target(game) -> tuple[Optional[Path], str]:
+    folder = game.folder_path()
+    if not folder.exists():
+        return None, "游戏文件夹不存在: %s" % folder
+    launch_file = game.launch_file.strip()
+    if launch_file:
+        # First try relative to game folder
+        target = folder / launch_file
+        if target.exists():
+            return target, "configured"
+        # Then try project root (for shared runners like maa_runner.py)
+        from pathlib import Path as _P
+        root_script = Path(__file__).resolve().parent / launch_file
+        if root_script.exists():
+            return root_script, "root"
+        return None, f"启动文件不存在: {launch_file}"
+    candidates: list[Path] = []
+    for pattern in ("*.exe", "*.bat", "*.cmd", "*.py", "*.lnk"):
+        candidates.extend(folder.rglob(pattern))
+    if not candidates:
+        return folder, "folder"
+    preferred_name_tokens = (
+        game.id.lower(), game.name.lower(),
+        "main", "ok-ww", "ok-gf2", "launcher", "run",
+    )
+    def score(path: Path) -> tuple:
+        name = path.name.lower(); ext = path.suffix.lower()
+        matches = sum(1 for token in preferred_name_tokens if token in name)
+        ext_score = {".exe": 5, ".bat": 4, ".cmd": 4, ".py": 3, ".lnk": 2}.get(ext, 0)
+        return (matches + ext_score, path.stat().st_mtime, -len(str(path)))
+    candidates.sort(key=score, reverse=True)
+    return candidates[0], "auto"
+
+
+
+def parse_launch_args(raw_args: str) -> list[str]:
+    import shlex
+    text = (raw_args or "").strip()
+    if not text:
+        return []
+    try:
+        return shlex.split(text, posix=False)
+    except Exception:
+        return text.split()
+
+
+def resolve_launch_args(game, task_name: Optional[str] = None) -> list[str]:
+    profile_name = (task_name or game.default_task or "").strip()
+    profile_args = ""
+    if profile_name:
+        profile_args = game.task_profiles.get(profile_name, "")
+    if not profile_args:
+        profile_args = game.launch_args
+    return parse_launch_args(profile_args)
+
+
+def launch_script(game, task_name: Optional[str] = None) -> tuple[Optional[subprocess.Popen], str]:
+    """Launch a game's script. Returns (process, message)."""
+    target, mode = find_launch_target(game)
+    if target is None:
+        return None, f"未找到可启动目标: {game.path}"
+
+    try:
+        extra_args = resolve_launch_args(game, task_name)
+        if target.is_dir():
+            os.startfile(str(target))
+            return None, f"未找到启动文件，已打开文件夹: {target}"
+
+
+        # Pre-launch (e.g. start emulator)
+        if getattr(game, "pre_launch", None):
+            import subprocess as _sp
+            _sp.Popen(game.pre_launch, shell=True, creationflags=_sp.CREATE_NO_WINDOW)
+            import time as _t
+            # pythonw.exe 下 sys.stdout 可能为 None，print 会抛异常，做 None 安全处理
+            try:
+                print(f"[launcher] 执行前置启动命令: {game.pre_launch}")
+            except Exception:
+                pass
+            _t.sleep(15)
+
+        suffix = target.suffix.lower()
+        cmd = [sys.executable, str(target), *extra_args] if suffix == ".py" else [str(target), *extra_args]
+        if suffix == ".py":
+            # .py scripts: stdout/stderr to DEVNULL to prevent pipe deadlock
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(target.parent),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            # Match the original launcher: all native/batch launchers use a
+            # separate console while always starting from the target folder.
+            # NOTE: .bat files with taskkill /im can kill the parent process.
+            # DoroHelper 启动.bat used taskkill /f /im python.exe (fixed via wmic).
+            # If adding new .bat entries, audit their cleanup logic carefully.
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(target.parent),
+                # Debug temporarily: keep stdout/stderr visible so native
+                # launcher initialization errors are not silently discarded.
+                # stdout=subprocess.DEVNULL,
+                # stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+
+        tag = f"已{'按配置' if mode == 'configured' else '自动识别并'}启动: {target.name}"
+        if extra_args:
+            tag += f" 参数 {' '.join(extra_args)}"
+
+        return proc, tag
+    except Exception as exc:
+        return None, f"启动失败: {exc}"
