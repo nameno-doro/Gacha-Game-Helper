@@ -9,10 +9,12 @@
 - MacroEditorDialog 参数列按坐标语义显示
 """
 import json
+import ctypes
 import tempfile
 import unittest
+from ctypes import wintypes
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from macro_engine.models import Macro, MacroAction, MacroMeta, WindowSignature
 from macro_engine.storage import load_macro, save_macro, macro_from_dict
@@ -243,6 +245,25 @@ class HookCleanupTests(unittest.TestCase):
         self.assertIsNone(r._keyboard_hook)
         self.assertIsNone(r._mouse_hook)
         self.assertEqual(r._thread_id, 0)
+
+
+class HookApiSignatureTests(unittest.TestCase):
+    """64-bit hook pointers must not be narrowed by ctypes defaults."""
+
+    def test_call_next_hook_ex_uses_pointer_sized_signature(self):
+        from macro_engine.recorder import _configure_hook_api
+
+        user32 = type("FakeUser32", (), {})()
+        user32.CallNextHookEx = MagicMock()
+
+        _configure_hook_api(user32)
+
+        self.assertEqual(
+            user32.CallNextHookEx.argtypes,
+            [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM],
+        )
+        self.assertIs(user32.CallNextHookEx.restype, wintypes.LPARAM)
+        self.assertEqual(ctypes.sizeof(wintypes.LPARAM), ctypes.sizeof(ctypes.c_void_p))
 
 
 class CompressMouseMovesTests(unittest.TestCase):

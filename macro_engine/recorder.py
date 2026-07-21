@@ -42,6 +42,21 @@ _MOUSE_MESSAGE_MAP = {
 }
 
 
+def _configure_hook_api(user32) -> None:
+    """Declare pointer-sized ctypes signatures used by low-level hooks."""
+    # Without argtypes ctypes treats Python integers as 32-bit c_int values.
+    # lParam is an address to KBDLLHOOKSTRUCT/MSLLHOOKSTRUCT, so forwarding a
+    # hook event on 64-bit Windows otherwise raises OverflowError and prevents
+    # the event from reaching the rest of the hook chain.
+    user32.CallNextHookEx.argtypes = [
+        wintypes.HHOOK,
+        ctypes.c_int,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.CallNextHookEx.restype = wintypes.LPARAM
+
+
 class MacroRecorder:
     """Windows low-level keyboard/mouse recorder with F6/F7 reserved."""
 
@@ -258,7 +273,8 @@ class MacroRecorder:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         self._thread_id = kernel32.GetCurrentThreadId()
-        callback_type = ctypes.WINFUNCTYPE(ctypes.c_longlong, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        callback_type = ctypes.WINFUNCTYPE(wintypes.LPARAM, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        _configure_hook_api(user32)
 
         class KBDLLHOOKSTRUCT(ctypes.Structure):
             _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
