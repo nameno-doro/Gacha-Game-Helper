@@ -272,13 +272,10 @@ class MacroRecorder:
         def key_proc(code, message, address):
             if code >= 0 and self.recording and not self.paused:
                 data = ctypes.cast(address, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                vk = int(data.vkCode)
-                result = user32.CallNextHookEx(None, code, message, address)
                 if message in (0x0100, 0x0104):
-                    self.record_key(vk, True)
+                    self.record_key(int(data.vkCode), True)
                 elif message in (0x0101, 0x0105):
-                    self.record_key(vk, False)
-                return result
+                    self.record_key(int(data.vkCode), False)
             return user32.CallNextHookEx(None, code, message, address)
 
         # mouse_move 节流计数器：高频鼠标移动（虚幻引擎等游戏可达 1000Hz）下，
@@ -289,38 +286,36 @@ class MacroRecorder:
 
         def mouse_proc(code, message, address):
             if code >= 0 and self.recording and not self.paused:
+                # mouse_move 的快速路径：尽量减少 Python 操作，避免高频鼠标移动
+                # 下回调耗时累积导致光标视觉卡顿（虚幻引擎等游戏鼠标事件密度高）。
                 if message == 0x0200:
                     if not self.record_mouse_move:
+                        # 不记录移动时跳过 cast 和 record_mouse
                         return user32.CallNextHookEx(None, code, message, address)
+                    # 节流：每 N 帧才处理一次，其余直接放行不进 Python 逻辑
                     _move_counter[0] += 1
                     if _move_counter[0] % _MOVE_THROTTLE != 0:
                         return user32.CallNextHookEx(None, code, message, address)
-                    # 先读取数据（后续钩子链可能修改），再放行事件，最后记录
                     data = ctypes.cast(address, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                     x, y = int(data.pt.x), int(data.pt.y)
-                    result = user32.CallNextHookEx(None, code, message, address)
+                    # 内联抖动过滤，避免调 record_mouse 的函数开销
                     px, py = self._previous
-                    if abs(x - px) >= 8 or abs(y - py) >= 8:
+                    if abs(x - px) < 8 and abs(y - py) < 8:
                         self._previous = (x, y)
-                        self.record_mouse("mouse_move", x, y)
-                    else:
-                        self._previous = (x, y)
-                    return result
-                # 非 mouse_move：先读数据、放行、再记录
+                        return user32.CallNextHookEx(None, code, message, address)
+                    self._previous = (x, y)
+                    # 超过阈值才进 record_mouse 走坐标转换分支
+                    self.record_mouse("mouse_move", x, y)
+                    return user32.CallNextHookEx(None, code, message, address)
                 data = ctypes.cast(address, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 if message == 0x020A:
                     delta = ctypes.c_short(data.mouseData >> 16).value
-                    result = user32.CallNextHookEx(None, code, message, address)
                     self.record_mouse("mouse_scroll", int(data.pt.x), int(data.pt.y), delta=delta)
                 else:
                     mapped = _MOUSE_MESSAGE_MAP.get(message)
                     if mapped is not None:
                         event, button = mapped
-                        result = user32.CallNextHookEx(None, code, message, address)
                         self.record_mouse(event, int(data.pt.x), int(data.pt.y), button=button)
-                    else:
-                        result = user32.CallNextHookEx(None, code, message, address)
-                return result
             return user32.CallNextHookEx(None, code, message, address)
 
         self._keyboard_proc = callback_type(key_proc)
