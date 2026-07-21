@@ -107,21 +107,19 @@ class RecordMouseWindowRelativeTests(unittest.TestCase):
         self.assertEqual(a.x, 1200)
         self.assertEqual(a.y, 800)
 
-    def test_absolute_mode_move_jitter_filtered(self):
-        """绝对模式 mouse_move 抖动过滤：位移 < 8 不记录，避免事件暴增卡死钩子。"""
+    def test_absolute_mode_records_smooth_mouse_moves(self):
+        """绝对模式必须保留小幅连续移动，轨迹体积由停止时压缩控制。"""
         r = self._make_recorder()
         r.absolute_mode = True
         r.record_mouse_move = True
         r._previous = (100, 100)
-        # 位移仅 (3, 2)，小于阈值 8，应被过滤
         r.record_mouse("mouse_move", 103, 102)
-        self.assertEqual(len(r.actions), 0)
-        # 位移 (20, 15) 超过阈值，应记录
-        r.record_mouse("mouse_move", 120, 115)
         self.assertEqual(len(r.actions), 1)
-        self.assertFalse(r.actions[0].relative)
-        self.assertEqual(r.actions[0].x, 120)
-        self.assertEqual(r.actions[0].y, 115)
+        r.record_mouse("mouse_move", 120, 115)
+        self.assertEqual(len(r.actions), 2)
+        self.assertFalse(r.actions[1].relative)
+        self.assertEqual(r.actions[1].x, 120)
+        self.assertEqual(r.actions[1].y, 115)
 
     def test_move_not_recorded_when_disabled(self):
         """record_mouse_move=False 时 mouse_move 不被记录（mouse_proc 早退路径）。"""
@@ -150,7 +148,7 @@ class RecordMouseWindowRelativeTests(unittest.TestCase):
         self.assertEqual(a.y, 30)
 
     def test_window_relative_move_jitter_filtered(self):
-        """窗口相对模式下 mouse_move 抖动过滤仍生效（位移 < 8 不记录）。"""
+        """窗口相对模式按累计位移采样，平滑移动不会被永久过滤。"""
         r = self._make_recorder()
         r.absolute_mode = False
         r.window_origin = (200, 150)
@@ -159,6 +157,10 @@ class RecordMouseWindowRelativeTests(unittest.TestCase):
         # 位移仅 (3, 2)，小于阈值 8，应被过滤
         r.record_mouse("mouse_move", 323, 202)
         self.assertEqual(len(r.actions), 0)
+        # 相对最后一次已记录位置累计超过阈值后应记录。
+        r.record_mouse("mouse_move", 329, 205)
+        self.assertEqual(len(r.actions), 1)
+        self.assertEqual((r.actions[0].x, r.actions[0].y), (129, 55))
 
     def test_start_resets_window_origin(self):
         """start() 重置 window_origin 为 (0,0)，避免上次录制残留。"""

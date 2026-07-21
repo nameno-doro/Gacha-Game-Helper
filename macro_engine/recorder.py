@@ -105,13 +105,6 @@ class MacroRecorder:
         self._total_paused_time = 0.0
         # 重置窗口原点，避免上一次录制的原点残留；由 begin_recording 重新注入
         self.window_origin = (0, 0)
-        # 主动触发垃圾回收并临时禁用：第一次录制后产生的 MacroAction 等垃圾
-        # 会在第二次录制期间触发 Python GC Stop-The-World 暂停，
-        # 导致 WH_MOUSE_LL 回调拿不到 GIL → 鼠标光标冻结。
-        # 录制只在几个到几十秒内，禁用 GC 不会造成内存问题。
-        import gc
-        gc.collect()
-        gc.disable()
         self._thread = threading.Thread(target=self._hook_loop, daemon=True, name="macro-recorder")
         self._thread.start()
         _diag("start() ok, recording=%s thread=%s", self.recording, self._thread.ident)
@@ -151,9 +144,6 @@ class MacroRecorder:
 
     def stop(self) -> list[MacroAction]:
         self.recording = False
-        # 恢复垃圾回收（录制期间禁用以防止 STW 暂停冻鼠标）
-        import gc
-        gc.enable()
         if self._thread_id:
             ctypes.windll.user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)
         if self._thread and self._thread.is_alive():
@@ -199,27 +189,19 @@ class MacroRecorder:
             if event == "mouse_move":
                 dx, dy = x - self._previous[0], y - self._previous[1]
                 if abs(dx) < 8 and abs(dy) < 8:
-                    self._previous = (x, y)
                     return
             self._previous = (x, y)
             self._append(MacroAction(event, self._elapsed(), x=rel_x, y=rel_y, button=button, delta=delta, relative=True))
         elif event == "mouse_move" and not self.absolute_mode:
             # 旧版鼠标相对位移（无窗口原点时的兜底，保持历史行为）
             dx, dy = x - self._previous[0], y - self._previous[1]
-            self._previous = (x, y)
             if abs(dx) < 8 and abs(dy) < 8:
                 return
+            self._previous = (x, y)
             self._append(MacroAction(event, self._elapsed(), x=dx, y=dy, relative=True))
         else:
-            # 绝对坐标逻辑：mouse_move 同样需要抖动过滤，避免事件暴增导致
-            # WH_MOUSE_LL 回调耗时累积触发 Windows 钩子超时摘除（鼠标卡死）
-            if event == "mouse_move":
-                dx, dy = x - self._previous[0], y - self._previous[1]
-                self._previous = (x, y)
-                if abs(dx) < 8 and abs(dy) < 8:
-                    return
-            else:
-                self._previous = (x, y)
+            # 绝对坐标移动逐事件记录；stop() 会按 16ms 时间窗压缩连续移动。
+            self._previous = (x, y)
             self._append(MacroAction(event, self._elapsed(), x=x, y=y, button=button, delta=delta, relative=False))
 
     def _append(self, action: MacroAction) -> None:
@@ -294,34 +276,10 @@ class MacroRecorder:
                     self.record_key(int(data.vkCode), False)
             return user32.CallNextHookEx(None, code, message, address)
 
-        # mouse_move 节流计数器：高频鼠标移动（虚幻引擎等游戏可达 1000Hz）下，
-        # 每帧进入 Python 处理会导致光标视觉卡顿。每 _MOVE_THROTTLE 帧才处理一次，
-        # 其余直接返回，把 Python 侧处理频率降到 ~100Hz，足够录制又不卡光标。
-        _move_counter = [0]
-        _MOVE_THROTTLE = 8
-
         def mouse_proc(code, message, address):
             if code >= 0 and self.recording and not self.paused:
-                # mouse_move 的快速路径：尽量减少 Python 操作，避免高频鼠标移动
-                # 下回调耗时累积导致光标视觉卡顿（虚幻引擎等游戏鼠标事件密度高）。
-                if message == 0x0200:
-                    if not self.record_mouse_move:
-                        # 不记录移动时跳过 cast 和 record_mouse
-                        return user32.CallNextHookEx(None, code, message, address)
-                    # 节流：每 N 帧才处理一次，其余直接放行不进 Python 逻辑
-                    _move_counter[0] += 1
-                    if _move_counter[0] % _MOVE_THROTTLE != 0:
-                        return user32.CallNextHookEx(None, code, message, address)
-                    data = ctypes.cast(address, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    x, y = int(data.pt.x), int(data.pt.y)
-                    # 内联抖动过滤，避免调 record_mouse 的函数开销
-                    px, py = self._previous
-                    if abs(x - px) < 8 and abs(y - py) < 8:
-                        self._previous = (x, y)
-                        return user32.CallNextHookEx(None, code, message, address)
-                    self._previous = (x, y)
-                    # 超过阈值才进 record_mouse 走坐标转换分支
-                    self.record_mouse("mouse_move", x, y)
+                if message == 0x0200 and not self.record_mouse_move:
+                    # 关闭轨迹录制时无需读取钩子结构，直接放行。
                     return user32.CallNextHookEx(None, code, message, address)
                 data = ctypes.cast(address, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 if message == 0x020A:
