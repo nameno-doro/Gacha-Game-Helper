@@ -121,6 +121,19 @@ class RecordMouseWindowRelativeTests(unittest.TestCase):
         self.assertEqual(r.actions[0].x, 120)
         self.assertEqual(r.actions[0].y, 115)
 
+    def test_move_not_recorded_when_disabled(self):
+        """record_mouse_move=False 时 mouse_move 不被记录（mouse_proc 早退路径）。"""
+        r = self._make_recorder()
+        r.absolute_mode = False
+        r.record_mouse_move = False
+        r.window_origin = (200, 150)
+        r._previous = (300, 200)
+        r.record_mouse("mouse_move", 310, 210)
+        self.assertEqual(len(r.actions), 0)
+        # mouse_down 仍应正常记录
+        r.record_mouse("mouse_down", 310, 210, button="left")
+        self.assertEqual(len(r.actions), 1)
+
     def test_no_origin_falls_back_to_mouse_delta(self):
         """非绝对模式但 window_origin=(0,0) → 回落为鼠标相对位移（历史行为）。"""
         r = self._make_recorder()

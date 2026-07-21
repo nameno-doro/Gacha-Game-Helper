@@ -242,6 +242,13 @@ class MacroRecorder:
 
         def mouse_proc(code, message, address):
             if code >= 0 and self.recording and not self.paused:
+                # mouse_move 且不记录移动时，跳过 ctypes.cast 和 record_mouse，
+                # 避免每帧获取 GIL 执行 Python 代码——高频鼠标移动下 GIL 开销
+                # 累积会导致 WH_MOUSE_LL 回调超时，Windows 摘除钩子使鼠标卡死。
+                if message == 0x0200 and not self.record_mouse_move:
+                    # 不记录移动时跳过 cast 和 record_mouse，避免高频鼠标移动
+                    # 下 GIL 开销累积导致钩子超时摘除（鼠标卡死）
+                    return user32.CallNextHookEx(None, code, message, address)
                 data = ctypes.cast(address, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 if message == 0x020A:
                     delta = ctypes.c_short(data.mouseData >> 16).value
@@ -281,10 +288,18 @@ class MacroRecorder:
             return
         message = wintypes.MSG()
         while self.recording:
-            if user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
+            # 一次性 pump 完所有积压消息，避免鼠标移动密集时消息队列积压。
+            # 钩子回调在 DispatchMessageW 里同步执行，若 pump 不及时，
+            # Windows 会认为低级钩子无响应（LowTimeroutHooks ~300ms）而摘除钩子，
+            # 表现为鼠标卡死。PM_REMOVE 表示取出后移除。
+            pumped = 0
+            while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 1) and pumped < 64:
                 user32.DispatchMessageW(ctypes.byref(message))
-            else:
-                time.sleep(0.005)
+                pumped += 1
+            if pumped == 0:
+                # 无消息时短暂让出 CPU；MsgWaitForMultipleObjects 比 sleep 更及时，
+                # 但 ctypes 调用不释放 GIL，这里用极短 sleep 保证钩子线程能快速响应
+                time.sleep(0.001)
 
     def _unhook(self) -> None:
         user32 = ctypes.windll.user32
