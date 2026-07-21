@@ -116,6 +116,83 @@ class PlayLaunchMacroTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("宏文件加载失败", msg)
 
+    def test_play_waits_for_platform_window_then_succeeds(self):
+        """_play_launch_macro 轮询等待 target 窗口就绪后再播放。"""
+        from macro_engine.models import Macro, MacroMeta, MacroAction, WindowSignature
+        macro = Macro(MacroMeta(id="l", name="l", game_id="g",
+                                target=WindowSignature(process_name="launcher.exe")),
+                      [MacroAction("key_down", 0, key=65), MacroAction("key_up", 100, key=65)])
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "launch.macro"
+            from macro_engine.storage import save_macro
+            save_macro(macro, path)
+            # mock WindowGuard：首次前台不匹配，第二次匹配
+            call_count = {"fg": 0}
+            fake_info = type("Info", (), {
+                "handle": 1, "title": "Launcher", "class_name": "",
+                "process_id": 1, "process_name": "launcher.exe",
+                "width": 800, "height": 600, "screen_width": 1920, "screen_height": 1080,
+                "dpi": 96, "window_left": 0, "window_top": 0,
+            })()
+            other_info = type("Info", (), {
+                "handle": 2, "title": "Other", "class_name": "",
+                "process_id": 2, "process_name": "other.exe",
+                "width": 800, "height": 600, "screen_width": 1920, "screen_height": 1080,
+                "dpi": 96, "window_left": 0, "window_top": 0,
+            })()
+            def fake_foreground():
+                call_count["fg"] += 1
+                return other_info if call_count["fg"] == 1 else fake_info
+            # mock MacroPlayer 避免真实播放
+            fake_player = MagicMock()
+            fake_player.start.return_value = (True, "宏已开始")
+            fake_player.running = False
+            fake_player.error = None
+            with patch("macro_engine.window_guard.WindowGuard") as GuardMock, \
+                 patch("macro_engine.player.MacroPlayer", return_value=fake_player):
+                guard_inst = GuardMock.return_value
+                guard_inst.foreground.side_effect = fake_foreground
+                guard_inst.matches.side_effect = lambda info, sig: (
+                    info.process_name == "launcher.exe", "OK"
+                )
+                guard_inst.find_window.return_value = 0
+                ok, msg = process_manager._play_launch_macro(path)
+        self.assertTrue(ok)
+        # 至少轮询了 2 次前台（首次不匹配 + 二次匹配）
+        self.assertGreaterEqual(call_count["fg"], 2)
+
+    def test_play_timeout_waiting_for_platform_window(self):
+        """平台窗口一直未就绪时返回超时失败。"""
+        from macro_engine.models import Macro, MacroMeta, MacroAction, WindowSignature
+        macro = Macro(MacroMeta(id="l", name="l", game_id="g",
+                                target=WindowSignature(process_name="launcher.exe")),
+                      [MacroAction("key_down", 0, key=65), MacroAction("key_up", 100, key=65)])
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "launch.macro"
+            from macro_engine.storage import save_macro
+            save_macro(macro, path)
+            other_info = type("Info", (), {
+                "handle": 2, "title": "Other", "class_name": "",
+                "process_id": 2, "process_name": "other.exe",
+                "width": 800, "height": 600, "screen_width": 1920, "screen_height": 1080,
+                "dpi": 96, "window_left": 0, "window_top": 0,
+            })()
+            # 用计数器让 monotonic 快速超过 60 秒上限
+            call_count = {"m": 0}
+            def fast_monotonic():
+                call_count["m"] += 1
+                return call_count["m"] * 61
+            with patch("macro_engine.window_guard.WindowGuard") as GuardMock, \
+                 patch("time.sleep"), \
+                 patch("time.monotonic", side_effect=fast_monotonic):
+                guard_inst = GuardMock.return_value
+                guard_inst.foreground.return_value = other_info
+                guard_inst.matches.return_value = (False, "前台进程不匹配")
+                guard_inst.find_window.return_value = 0
+                ok, msg = process_manager._play_launch_macro(path)
+        self.assertFalse(ok)
+        self.assertIn("等待平台窗口超时", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

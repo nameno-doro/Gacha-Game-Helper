@@ -273,17 +273,46 @@ def _play_launch_macro(macro_path: Path) -> tuple[bool, str]:
     启动宏是用户录制的"点击游戏图标"操作序列，用于平台依赖型游戏
     （胜利女神/尘白等）拉起游戏本体。MacroPlayer 同步播放，完成或
     失败后返回。宏播放期间占用前台输入，最多等待 60 秒。
+
+    播放前会轮询等待宏 target 签名匹配的窗口出现并成为前台：
+    pre_launch 启动平台后平台窗口可能需要数秒到数十秒才就绪，
+    固定 sleep 无法覆盖所有平台启动速度，故改为自适应轮询等待。
     """
     import time as _t
     try:
         from macro_engine.storage import load_macro
         from macro_engine.player import MacroPlayer
+        from macro_engine.window_guard import WindowGuard
     except Exception as exc:
         return False, f"宏引擎加载失败: {exc}"
     try:
         macro = load_macro(macro_path)
     except Exception as exc:
         return False, f"宏文件加载失败: {exc}"
+    # 自适应等待平台窗口就绪：轮询查找 target 签名匹配的窗口并激活到前台。
+    # 平台（如 WeGameLauncher）启动速度不一，固定 sleep 无法可靠覆盖。
+    guard = WindowGuard()
+    wait_deadline = _t.monotonic() + 60  # 最多等 60 秒
+    ready = False
+    while _t.monotonic() < wait_deadline:
+        info = guard.foreground()
+        matched, _ = guard.matches(info, macro.meta.target)
+        if matched:
+            ready = True
+            break
+        # 前台不匹配，尝试按签名查找窗口并激活（平台窗口可能已出现但未获焦点）
+        handle = guard.find_window(macro.meta.target)
+        if handle:
+            guard.bring_to_forefront(handle)
+            _t.sleep(1)  # 给焦点迁移一点时间，再复查前台
+            info = guard.foreground()
+            matched, _ = guard.matches(info, macro.meta.target)
+            if matched:
+                ready = True
+                break
+        _t.sleep(1)
+    if not ready:
+        return False, "等待平台窗口超时，请确认前置启动命令正确且平台能正常打开"
     player = MacroPlayer()
     ok, msg = player.start(macro, loop_count=1, speed=1.0)
     if not ok:
