@@ -61,6 +61,9 @@ class MacroService:
 
     def finish_recording(self, game_id: str, name: str) -> Macro:
         if self._target is None:
+            # 兜底：即使 _target 丢失也确保卸载钩子，避免残留钩子导致
+            # 下次录制加倍链引发鼠标卡死
+            self.recorder.stop()
             raise RuntimeError("没有录制目标窗口")
         actions = self.recorder.stop()
         target = self._target

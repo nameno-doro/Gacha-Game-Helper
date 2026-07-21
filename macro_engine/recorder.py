@@ -55,6 +55,10 @@ class MacroRecorder:
     def start(self) -> None:
         if self.recording:
             return
+        # 防御性清理：确保没有残留钩子。如果上一次 stop() 因异常等原因
+        # 没有走到 _unhook()，旧钩子会残留在系统中，导致第二次录制时
+        # 钩子链加倍 → 回调耗时翻倍 → 鼠标卡死。
+        self._unhook()
         self.actions = []
         self.recording = True
         self.stop_requested = False
@@ -110,6 +114,7 @@ class MacroRecorder:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._unhook()
+        self._thread = None  # 确保旧线程引用被清理
         with self._lock:
             # 窗口相对模式下 mouse_move 不压缩，保留全部客户区坐标帧
             win_left, win_top = self.window_origin
