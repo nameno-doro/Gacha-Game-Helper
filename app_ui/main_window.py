@@ -22,6 +22,7 @@ from calendar_notification_service import CalendarNotificationService
 from app_ui.crash_guard import safe_slot
 from credential_store import CredentialStore
 from discovery_service import DiscoveryCandidate, DiscoveryService
+import mumu_detector
 from game_library_service import GameLibraryService
 from app_ui.gantt_timeline import GanttTimeline, SUBTYPE_COLORS, TYPE_LABELS
 from app_ui.setting_cards import ControlSettingCard
@@ -305,6 +306,14 @@ class MainWindow(FluentWindow):
         self.pause_record_btn = PushButton(FluentIcon.PAUSE, "暂停录制", self.macros_page)
         self.pause_record_btn.clicked.connect(self._toggle_pause_recording)
         self.pause_record_btn.setVisible(False)
+        # “停止播放”按钮：宏播放期间显示，用于停止当前宏
+        self.stop_play_btn = PushButton(FluentIcon.CLOSE, "停止播放", self.macros_page)
+        self.stop_play_btn.clicked.connect(self._stop_playback)
+        self.stop_play_btn.setVisible(False)
+        # “暂停/继续播放”按钮：宏播放期间暂停或继续回放
+        self.pause_play_btn = PushButton(FluentIcon.PAUSE, "暂停播放", self.macros_page)
+        self.pause_play_btn.clicked.connect(self._toggle_pause_playback)
+        self.pause_play_btn.setVisible(False)
         run_macro = PushButton(FluentIcon.PLAY, "运行选中宏", self.macros_page)
         run_macro.clicked.connect(self.run_selected_macro)
         edit_macro = PushButton(FluentIcon.EDIT, "编辑宏", self.macros_page)
@@ -320,6 +329,8 @@ class MainWindow(FluentWindow):
         macro_tools.addWidget(self.record_macro_btn)
         macro_tools.addWidget(self.stop_record_btn)
         macro_tools.addWidget(self.pause_record_btn)
+        macro_tools.addWidget(self.stop_play_btn)
+        macro_tools.addWidget(self.pause_play_btn)
         macro_tools.addWidget(run_macro)
         macro_tools.addWidget(edit_macro)
         macro_tools.addWidget(delete_macro)
@@ -994,7 +1005,11 @@ class MainWindow(FluentWindow):
         folder = QFileDialog.getExistingDirectory(self, "选择游戏或启动器目录")
         if not folder:
             return
-        self._add_game_entry(name.strip(), folder, tracking_only=False)
+        game_id = self._add_game_entry(name.strip(), folder, tracking_only=False)
+
+        # 添加后自动检测 MuMu 模拟器
+        self._offer_mumu_config(game_id, name.strip())
+
         self._info("游戏已添加", "未找到现成脚本时，请在宏库录制自定义宏。")
 
     @safe_slot
@@ -1029,6 +1044,95 @@ class MainWindow(FluentWindow):
             raise RuntimeError("；".join(issue.message for issue in report.issues))
         self.reload_data()
         return game_id
+
+    def _offer_mumu_config(self, game_id: str, game_name: str) -> None:
+        """检测 MuMu 模拟器，如果找到则询问用户是否自动配置。
+
+        在添加游戏后自动调用，检测成功时弹出实例选择对话框。
+        """
+        # 异步运行检测避免阻塞 UI
+        def _detect():
+            install = mumu_detector.detect_installation()
+            if install is None:
+                return  # 未检测到，静默跳过
+            instances = mumu_detector.list_vm_instances(install)
+            if not instances:
+                return  # 无可用实例，静默跳过
+
+            # 在主线程弹窗询问
+            self._show_mumu_dialog(game_id, game_name, install, instances)
+
+        threading.Thread(target=_detect, daemon=True).start()
+
+    def _show_mumu_dialog(self, game_id: str, game_name: str,
+                          install: mumu_detector.MuMuInstallation,
+                          instances: list[mumu_detector.MuMuVMInstance]) -> None:
+        """显示 MuMu 配置确认对话框（在主线程运行）。"""
+        from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton, QMessageBox
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("检测到 MuMu 模拟器")
+        dialog.setMinimumWidth(480)
+
+        layout = QVBoxLayout(dialog)
+
+        # 提示文字
+        layout.addWidget(QLabel(
+            f"已为「{game_name}」检测到 MuMu 模拟器：\n"
+            f"📂 {install.install_path}\n"
+            f"📋 {len(instances)} 个虚拟机实例"
+        ))
+
+        # 实例选择
+        combo = QComboBox()
+        for inst in instances:
+            status = "● 运行中" if inst.running else "○ 已停止"
+            combo.addItem(f"[{inst.index}] {inst.name}  {status}", inst.index)
+        # 默认选中正在运行的实例
+        running_idx = next((i for i, inst in enumerate(instances) if inst.running), 0)
+        combo.setCurrentIndex(running_idx)
+        layout.addWidget(QLabel("选择要启动的虚拟机实例："))
+        layout.addWidget(combo)
+
+        # 按钮
+        btn_layout = QHBoxLayout()
+        skip_btn = QPushButton("暂不配置")
+        confirm_btn = QPushButton("✓ 自动配置")
+        confirm_btn.setDefault(True)
+        btn_layout.addWidget(skip_btn)
+        btn_layout.addWidget(confirm_btn)
+        layout.addLayout(btn_layout)
+
+        def on_confirm():
+            vm_index = combo.currentData()
+            cmd = mumu_detector.launch_command(install, vm_index)
+
+            # 更新配置
+            config = self.service.load_all()
+            for game in config.get("games", []):
+                if game.get("id") == game_id:
+                    game["pre_launch"] = cmd
+                    game["concurrent_group"] = "mumu模拟器（并行）"
+                    break
+            report = self.service.save_all(config)
+            if report.is_healthy:
+                self.reload_data()
+                QMessageBox.information(dialog, "配置完成",
+                    f"已自动配置：\n\n"
+                    f"启动命令: {cmd}\n"
+                    f"并发分组: mumu模拟器（并行）\n\n"
+                    f"录制启动宏后即可一键启动！")
+            else:
+                QMessageBox.warning(dialog, "保存失败",
+                    "配置写入失败，请稍后手动配置。")
+            dialog.accept()
+
+        def on_skip():
+            dialog.reject()
+
+        confirm_btn.clicked.connect(on_confirm)
+        skip_btn.clicked.connect(on_skip)
+        dialog.exec()
 
     @safe_slot
     def show_environment_status(self) -> None:
@@ -1196,6 +1300,25 @@ class MainWindow(FluentWindow):
         else:
             self.macro_service.pause_recording()
             self.pause_record_btn.setText("继续录制")
+
+    # ---- 回放控制 ----
+
+    def _toggle_pause_playback(self) -> None:
+        """切换宏回放暂停/继续状态，并更新按钮文案。"""
+        if self.scheduler.is_macro_paused():
+            self.scheduler.resume_macro()
+            self.pause_play_btn.setText("暂停播放")
+        else:
+            self.scheduler.pause_macro()
+            self.pause_play_btn.setText("继续播放")
+
+    def _stop_playback(self) -> None:
+        """停止当前宏回放。"""
+        if self.scheduler.stop_macro():
+            self.log_view.appendPlainText("已停止宏回放")
+        else:
+            self.scheduler.stop()
+            self.log_view.appendPlainText("已停止调度")
 
     def _finish_recording_if_requested(self) -> None:
         # F7 钩子触发 stop_requested 后进入保存流程
@@ -1643,6 +1766,10 @@ class MainWindow(FluentWindow):
             if event.game_id:
                 if event.type == "task_start":
                     self.runtime_status[event.game_id] = "运行中"
+                    if event.kind == "macro":
+                        self.stop_play_btn.setVisible(True)
+                        self.pause_play_btn.setVisible(True)
+                        self.pause_play_btn.setText("暂停播放")
                 elif event.type == "task_done":
                     self.runtime_status[event.game_id] = "已完成"
                 elif event.type == "task_timeout":
@@ -1664,6 +1791,8 @@ class MainWindow(FluentWindow):
                     self.log_view.appendPlainText(f"通知发送失败：{exc}")
             if event.type == "schedule_complete":
                 self.overview_status.setText("调度器：空闲")
+                self.stop_play_btn.setVisible(False)
+                self.pause_play_btn.setVisible(False)
                 if scheduler_config.get("notify_script_log", True):
                     threading.Thread(
                         target=self._push_completion_notification,

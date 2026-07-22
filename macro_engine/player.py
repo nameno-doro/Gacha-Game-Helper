@@ -15,10 +15,15 @@ class MacroPlayer:
     def __init__(self, guard: WindowGuard | None = None) -> None:
         self.guard = guard or WindowGuard()
         self._stop = threading.Event()
+        self._pause = threading.Event()
         self._thread: threading.Thread | None = None
         self.error: str | None = None
         self.completed = False
         self.action_index = 0
+
+    @property
+    def paused(self) -> bool:
+        return self._pause.is_set()
 
     @property
     def running(self) -> bool:
@@ -58,8 +63,17 @@ class MacroPlayer:
     def stop(self, reason: str = "用户停止") -> None:
         self.error = reason
         self._stop.set()
+        self._pause.clear()  # 解除暂停阻塞，让线程退出
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
+
+    def pause(self) -> None:
+        """暂停回放。对已暂停状态再次调用无副作用。"""
+        self._pause.set()
+
+    def resume(self) -> None:
+        """继续回放。对非暂停状态再次调用无副作用。"""
+        self._pause.clear()
 
     def _play(self, macro: Macro, loop_count: int = 1, speed: float = 1.0, start_pos: tuple[int, int] | None = None) -> None:
         try:
@@ -102,9 +116,17 @@ class MacroPlayer:
         return False
 
     def _wait_interruptible(self, seconds: float) -> bool:
-        """Wait in short slices so ESC works even during a long macro delay."""
+        """Wait in short slices so ESC and pause work even during a long macro delay."""
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
+            # Pause check：暂停时阻塞，直到继续或停止
+            while self._pause.is_set():
+                if self._stop.wait(0.05):
+                    return True
+                if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+                    self.error = "已通过 ESC 紧急停止"
+                    self._stop.set()
+                    return True
             if self._stop.wait(min(0.05, deadline - time.monotonic())):
                 return True
             if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:

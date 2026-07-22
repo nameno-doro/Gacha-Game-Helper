@@ -75,6 +75,7 @@ class SchedulerEvent:
     timeout_game: str = ""
     error_lines: list[str] = field(default_factory=list)
     ai_diagnosis: str = ""
+    kind: str = ""
 
 
 def _dbg(msg: str) -> None:
@@ -108,6 +109,7 @@ class Scheduler:
         self._timeout_reported: set[str] = set()
         self._total_tasks: int = 0
         self._mumu_launched: bool = False
+        self._games_launched: set[str] = set()  # 已完成游戏启动的游戏 ID（纯宏任务用）
         self._log_baselines: dict[str, dict] = {}  # game_id -> {logfile: size}
 
     @property
@@ -145,6 +147,43 @@ class Scheduler:
     def is_running(self) -> bool:
         return self._active
 
+    def _foreach_macro(self, fn, action_name="") -> bool:
+        """Find the first running macro task and call fn(handle.player). Returns True if found."""
+        with self._lock:
+            for rt in list(self._running):
+                if rt.kind == "macro":
+                    try:
+                        fn(rt.handle.player)
+                        return True
+                    except Exception:
+                        _dbg("macro %s: %s failed" % (action_name, rt.task_name))
+        return False
+
+    def pause_macro(self) -> bool:
+        return self._foreach_macro(lambda p: p.pause(), "pause")
+
+    def resume_macro(self) -> bool:
+        return self._foreach_macro(lambda p: p.resume(), "resume")
+
+    def is_macro_paused(self) -> bool:
+        with self._lock:
+            for rt in list(self._running):
+                if rt.kind == "macro":
+                    return rt.handle.player.paused
+        return False
+
+    def stop_macro(self) -> bool:
+        """Stop the first running macro task. Other (script) tasks continue."""
+        with self._lock:
+            for rt in list(self._running):
+                if rt.kind == "macro":
+                    try:
+                        rt.handle.terminate()
+                        return True
+                    except Exception:
+                        pass
+        return False
+
     def start(self) -> None:
         if self._active:
             _dbg("start: already active, ignoring")
@@ -171,6 +210,7 @@ class Scheduler:
             _dbg("_run started")
             # Reset per-session state (Scheduler instance is reused across runs)
             self._mumu_launched = False
+            self._games_launched = set()
             self._completed_game_names = []
             self._timeout_reported = set()
             self._log_baselines = {}
@@ -349,6 +389,21 @@ class Scheduler:
                         # Record log baseline before launching scripts; macros have no log file.
                         if candidate.kind != "macro":
                             log_scanner.record_baseline(candidate.game, self._log_baselines)
+                        # 【纯宏任务游戏启动】第一个宏任务执行游戏的前置启动和启动宏
+                        if candidate.kind == "macro" and candidate.game.id not in self._games_launched:
+                            _dbg("step3: launching game %s for macro task" % candidate.game.id)
+                            launch_ok, launch_msg = process_manager.launch_game(candidate.game)
+                            # 无论成功与否都标记已尝试，避免后续宏任务反复重试
+                            self._games_launched.add(candidate.game.id)
+                            if not launch_ok:
+                                _dbg("step3: game launch failed: %s" % launch_msg)
+                                self._emit_event("log", game_id=candidate.game.id, game_name=candidate.game.name,
+                                    message="[%s] 游戏启动失败，跳过宏任务: %s" % (candidate.game.name, launch_msg))
+                                with self._lock:
+                                    if candidate in self._pending:
+                                        self._pending.remove(candidate)
+                                continue
+                            _dbg("step3: game %s launched OK" % candidate.game.id)
                         handle = create_task_handle(candidate)
                         started, msg = handle.start()
                         with self._lock:
@@ -359,7 +414,8 @@ class Scheduler:
                                 self._running.append(rt)
                                 _dbg("step3: ok r=%d p=%d" % (len(self._running), len(self._pending)))
                                 self._emit_event("task_start", game_id=candidate.game.id, game_name=candidate.game.name,
-                                    message="launch [%s] %s: %s" % (candidate.game.name, candidate.task_name, msg))
+                                    message="launch [%s] %s: %s" % (candidate.game.name, candidate.task_name, msg),
+                                    kind=candidate.kind)
                             else:
                                 _dbg("step3: fail msg=%s" % msg)
                                 self._emit_event("log", game_id=candidate.game.id, game_name=candidate.game.name,
