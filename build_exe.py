@@ -1,0 +1,203 @@
+"""
+构建独立 .exe 分发包
+用法：python build_exe.py
+"""
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).parent.resolve()
+DIST_DIR = PROJECT_DIR / "dist" / "Gacha-Game-Helper"
+# 使用唯一临时目录避免与旧构建文件冲突
+import time
+_BUILD_TAG = time.strftime("%Y%m%d-%H%M%S")
+_TEMP_DIR = PROJECT_DIR / "dist" / f".build_{_BUILD_TAG}"
+
+# 获取 maa 包路径（包含原生 DLL）
+_maa_path = subprocess.run(
+    [sys.executable, "-c", "import maa, os; print(os.path.dirname(maa.__file__))"],
+    capture_output=True, text=True, check=True
+).stdout.strip()
+MAA_BIN = Path(_maa_path) / "bin"
+MAA_BIN_GLOB = f"{MAA_BIN}{os.sep}*"
+
+# 清理旧的构建产物（使用 PowerShell 避免权限问题）
+_clean_old = [
+    "powershell", "-Command",
+    f"Remove-Item -LiteralPath '{PROJECT_DIR / 'build'}' -Recurse -Force -ErrorAction SilentlyContinue;" +
+    f"Remove-Item -LiteralPath '{PROJECT_DIR / 'dist' / 'Gacha-Game-Helper'}' -Recurse -Force -ErrorAction SilentlyContinue"
+]
+subprocess.run(_clean_old, capture_output=True)
+print("[build] 已清理旧构建产物")
+
+# 收集所有需要打包的 .py 文件作为隐藏导入
+hidden_imports = [
+    # 项目主模块
+    "ai_analyzer", "bili_tracker", "calendar_notification_service",
+    "config_service", "credential_store", "discovery_service",
+    "game_library_service", "game_wizard", "load_monitor",
+    "log_scanner", "macro_service", "online_import_service",
+    "process_manager", "scheduler", "task_runtime",
+    "tray_service", "ui_entry", "update_checker", "updater",
+    "self_updater",
+    "version", "wecom_bot",
+    # app_ui 子模块
+    "app_ui.crash_guard", "app_ui.gantt_timeline",
+    "app_ui.setting_cards",
+    # macro_engine 子模块
+    "macro_engine.models", "macro_engine.recorder",
+    "macro_engine.runtime", "macro_engine.storage",
+    "macro_engine.window_guard",
+    # maa 子模块
+    "maa", "maa.agent", "maa.agent.agent_server", "maa.context",
+    "maa.controller", "maa.custom_action", "maa.custom_recognition",
+    "maa.define", "maa.resource", "maa.tasker", "maa.toolkit",
+    "maa.library",
+    # 其他可能动态导入的
+    "PIL._tkinter_finder",
+]
+
+# 导入的第三方包，需要 -collect-all
+collect_all = [
+    "qfluentwidgets",
+    "bilibili_api",
+    "pystray",
+]
+
+# 需要包含的额外数据文件
+datas = [
+    (str(PROJECT_DIR / "README.md"), "."),
+    (str(PROJECT_DIR / "使用说明.md"), "."),
+    (str(PROJECT_DIR / "requirements.txt"), "."),
+    (str(PROJECT_DIR / "docs"), "docs"),
+]
+
+# 构建命令
+cmd = [
+    sys.executable, "-m", "PyInstaller",
+    "--noconfirm", "--clean",
+    "--distpath", str(_TEMP_DIR),  # 先用临时目录避免权限冲突
+    "--workpath", str(PROJECT_DIR / "build"),
+    "--specpath", str(PROJECT_DIR / "build"),
+    "--windowed",  # 无控制台窗口
+    "--name", "Gacha-Game-Helper",
+    # maa 原生 DLL 作为二进制依赖
+    "--add-binary", f"{MAA_BIN_GLOB};maa/bin",
+    # 添加数据文件
+]
+for src, dst in datas:
+    cmd.extend(["--add-data", f"{src};{dst}"])
+# 收集完整包
+for pkg in collect_all:
+    cmd.extend(["--collect-all", pkg])
+# 隐藏导入
+for mod in hidden_imports:
+    cmd.extend(["--hidden-import", mod])
+# 排除不必要的包，减少体积
+excludes = [
+    "matplotlib", "scipy", "pandas", "notebook", "jupyter",
+    "setuptools", "pip", "hypothesis", "sphinx", "docutils",
+    "tkinter.test", "unittest",
+]
+for mod in excludes:
+    cmd.extend(["--exclude-module", mod])
+# 主入口
+cmd.append(str(PROJECT_DIR / "launcher.py"))
+
+sys.stdout.reconfigure(encoding="utf-8") if hasattr(sys.stdout, "reconfigure") else None
+print("[build] 开始构建 .exe ...")
+print("=" * 44)
+result = subprocess.run(cmd, cwd=PROJECT_DIR)
+if result.returncode != 0:
+    print("[build] ERROR 构建失败！")
+    sys.exit(1)
+
+print("[build] OK .exe 构建成功！")
+
+# 从临时目录移动到最终目录
+_TEMP_DIST = _TEMP_DIR / "Gacha-Game-Helper"
+# 如果旧的 DIST_DIR 存在，用 PowerShell 强制删除
+if DIST_DIR.exists():
+    powershell_del = [
+        "powershell", "-Command",
+        f"Remove-Item -LiteralPath '{DIST_DIR}' -Recurse -Force -ErrorAction SilentlyContinue"
+    ]
+    subprocess.run(powershell_del, capture_output=True)
+if _TEMP_DIST.exists():
+    _TEMP_DIST.rename(DIST_DIR)
+print(f"[build] 输出目录: {DIST_DIR}")
+
+# ── 嵌入版本号到 _internal/VERSION ────────────────────
+_version_tag = subprocess.run(
+    [sys.executable, "-c", "from version import __version__; print(__version__)"],
+    capture_output=True, text=True, cwd=PROJECT_DIR
+).stdout.strip()
+if not _version_tag or _version_tag == "dev":
+    # fallback: 从 git tag 读
+    _version_tag = subprocess.run(
+        ["git", "describe", "--tags", "--always"],
+        capture_output=True, text=True, cwd=PROJECT_DIR,
+        timeout=5).stdout.strip()
+if _version_tag:
+    _clean_ver = _version_tag.lstrip("vV")
+    ver_path = DIST_DIR / "_internal" / "VERSION"
+    ver_path.parent.mkdir(parents=True, exist_ok=True)
+    ver_path.write_text(_clean_ver, encoding="utf-8")
+    print(f"[build] 版本号已嵌入: {_clean_ver}")
+else:
+    print("[build] WARN 版本号未嵌入，将使用 dev")
+
+# 将文档和数据拷贝到 .exe 同级（方便用户直接看到）
+import shutil
+for item in ["README.md", "使用说明.md", "requirements.txt"]:
+    src = PROJECT_DIR / item
+    dst = DIST_DIR / item
+    if src.exists():
+        shutil.copy2(src, dst)
+        print(f"[build] 已复制 {item} 到根目录")
+
+# 复制 docs/
+docs_src = PROJECT_DIR / "docs"
+docs_dst = DIST_DIR / "docs"
+if docs_src.exists():
+    shutil.copytree(docs_src, docs_dst, dirs_exist_ok=True)
+    print(f"[build] 已复制 docs/ 到根目录")
+
+# 写一个给朋友看的说明
+readme_note = """\
+=================================
+  Gacha Game Helper - 解压即用版
+=================================
+
+使用方法：
+  1. 双击 Gacha-Game-Helper.exe 启动程序
+  2. 首次启动会自动生成 config/ 配置文件
+  3. 如果杀毒软件弹出提示，请选择"允许运行"
+
+系统要求：
+  - Windows 10 或 Windows 11
+  - 无需安装 Python（已全部打包）
+
+更多说明见 README.md
+"""
+(DIST_DIR / "使用说明.txt").write_text(readme_note, encoding="utf-8")
+print("[build] 已生成 使用说明.txt")
+
+# 验证产物
+exe_path = DIST_DIR / "Gacha-Game-Helper.exe"
+if exe_path.exists():
+    size_mb = exe_path.stat().st_size / (1024 * 1024)
+    print(f"[build] 文件大小: {size_mb:.1f} MB")
+else:
+    print("[build] WARN 未找到 exe 文件，请检查 dist 目录")
+
+# 清理临时构建目录（强制删除）
+_cleanup_cmd = [
+    "powershell", "-Command",
+    f"Remove-Item -LiteralPath '{_TEMP_DIR}' -Recurse -Force -ErrorAction SilentlyContinue;" +
+    f"Remove-Item -LiteralPath '{PROJECT_DIR / 'build'}' -Recurse -Force -ErrorAction SilentlyContinue"
+]
+subprocess.run(_cleanup_cmd, capture_output=True)
+print("[build] 清理临时文件完成")

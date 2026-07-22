@@ -548,6 +548,15 @@ class MainWindow(FluentWindow):
         maintenance_group.addSettingCard(ControlSettingCard(FluentIcon.SAVE, "应用设置", "保存调度、通知和后台运行选项", save_scheduler, maintenance_group))
         self.settings_page.content.addWidget(maintenance_group)
 
+        # ── 关于与更新 ────────────────────────────
+        about_group = SettingCardGroup("关于与更新", self.settings_page)
+        self.version_label = BodyLabel(VERSION_LABEL, about_group)
+        check_app_update = PushButton(FluentIcon.UPDATE, "检查应用更新", about_group)
+        check_app_update.clicked.connect(self._check_app_update)
+        about_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "当前版本", f"Gacha Game Helper {VERSION_LABEL}", self.version_label, about_group))
+        about_group.addSettingCard(ControlSettingCard(FluentIcon.UPDATE, "应用更新", "从 GitHub 检查新版本并自动更新", check_app_update, about_group))
+        self.settings_page.content.addWidget(about_group)
+
     @safe_slot
     def reload_data(self) -> None:
         config = self.service.load_all()
@@ -911,6 +920,53 @@ class MainWindow(FluentWindow):
             self._info("导入完成", "已生成推荐默认配置；没有现成任务时可录制自定义宏。")
         else:
             self._info("导入失败", "；".join(issue.message for issue in report.issues))
+
+    @safe_slot
+    def _check_app_update(self) -> None:
+        """检查主程序更新（self_updater）。"""
+        from self_updater import check_self_update, download_update, apply_update
+
+        result = check_self_update()
+
+        if result["status"] == "dev":
+            QMessageBox.information(self, "开发环境", "当前为开发环境，请先构建 .exe 再检查更新。")
+            return
+
+        if result["status"] == "error":
+            QMessageBox.warning(self, "检查失败", f"无法检查更新：{result['error']}")
+            return
+
+        if result["status"] == "latest":
+            QMessageBox.information(self, "已是最新", f"当前版本 {result['current']}，无需更新。")
+            return
+
+        # status == "available"
+        reply = QMessageBox.question(
+            self, "发现新版本",
+            f"当前版本：{result['current']}\n"
+            f"最新版本：{result['latest']}\n"
+            f"更新说明：{result.get('body', '无')[:200]}\n\n"
+            f"是否下载并安装更新？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        # 下载
+        self._info("正在下载...", f"新版本 {result['latest']}")
+        import tempfile
+        zip_path = Path(tempfile.gettempdir()) / f"Gacha-Game-Helper_{result['latest']}.zip"
+        if not download_update(result["asset_url"], zip_path):
+            QMessageBox.warning(self, "下载失败", "请检查网络连接后重试。")
+            return
+
+        # 应用更新
+        self._info("正在安装...", "更新完成后会自动重启")
+        if apply_update(zip_path):
+            QMessageBox.information(self, "更新即将完成", "程序将关闭，更新完成后会自动重启。")
+            self._quit_application()
+        else:
+            QMessageBox.warning(self, "更新失败", "安装更新时出错，请重试。")
 
     @safe_slot
     def import_external_script(self) -> None:

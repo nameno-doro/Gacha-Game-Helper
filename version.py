@@ -1,9 +1,22 @@
-"""Version auto-generated from Git tags with static fallback."""
-import subprocess
+"""Version auto-generated from Git tags with static fallback for packaged builds."""
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
+
+
+def _static_version() -> str:
+    """读取打包时嵌入的 VERSION 文件（仅 PyInstaller 打包后生效）。"""
+    try:
+        base = Path(sys._MEIPASS)  # type: ignore[attr-defined]
+    except AttributeError:
+        return ""
+    ver_file = base / "VERSION"
+    if ver_file.exists():
+        return ver_file.read_text(encoding="utf-8").strip()
+    return ""
 
 
 def _git_version() -> str:
@@ -40,9 +53,9 @@ def _parse_version_tuple(v: str) -> tuple:
 
 # -- Public API -----------------------------------------------------------
 
-# If git is available, use it; otherwise fall back to a static default
-__version__ = _git_version()
+# 优先级：静态版本（打包后） > git 版本（开发时） > "dev"
+__version__ = _static_version() or _git_version() or "dev"
 __version_info__ = _parse_version_tuple(__version__)
 
 # Friendly UI label (e.g. "v2.0.0")
-VERSION_LABEL = f"v{__version__}"
+VERSION_LABEL = f"v{__version__}" if __version__ != "dev" else __version__
