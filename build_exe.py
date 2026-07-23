@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).parent.resolve()
-DIST_DIR = PROJECT_DIR / "dist" / "Gacha-Game-Helper"
+DIST_DIR = Path(r"E:\gacha_game_helper")
 # 使用唯一临时目录避免与旧构建文件冲突
 import time
 _BUILD_TAG = time.strftime("%Y%m%d-%H%M%S")
@@ -20,7 +20,7 @@ _TEMP_DIR = PROJECT_DIR / "dist" / f".build_{_BUILD_TAG}"
 _clean_old = [
     "powershell", "-Command",
     f"Remove-Item -LiteralPath '{PROJECT_DIR / 'build'}' -Recurse -Force -ErrorAction SilentlyContinue;" +
-    f"Remove-Item -LiteralPath '{PROJECT_DIR / 'dist' / 'Gacha-Game-Helper'}' -Recurse -Force -ErrorAction SilentlyContinue"
+    f"Remove-Item -LiteralPath '{DIST_DIR}' -Recurse -Force -ErrorAction SilentlyContinue"
 ]
 subprocess.run(_clean_old, capture_output=True)
 print("[build] 已清理旧构建产物")
@@ -112,7 +112,8 @@ if DIST_DIR.exists():
     ]
     subprocess.run(powershell_del, capture_output=True)
 if _TEMP_DIST.exists():
-    _TEMP_DIST.rename(DIST_DIR)
+    # 临时目录在项目盘，最终目录可能在其他盘，不能使用 Path.rename。
+    shutil.move(str(_TEMP_DIST), str(DIST_DIR))
 print(f"[build] 输出目录: {DIST_DIR}")
 
 # ── 嵌入版本号到 _internal/VERSION ────────────────────

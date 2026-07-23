@@ -29,7 +29,12 @@ from bilibili_api import user
 # ---------------------------------------------------------------------------
 # 路径常量
 # ---------------------------------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
+# 开发环境使用项目根目录；PyInstaller 冻结版使用 EXE 所在目录。
+# 不要把运行时配置写入 _internal，否则打包副本会混入本地日历缓存。
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = BASE_DIR / "config"
 CONFIG_PATH = CONFIG_DIR / "bili_tracker.json"
 
