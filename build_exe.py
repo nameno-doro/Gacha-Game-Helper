@@ -15,13 +15,6 @@ import time
 _BUILD_TAG = time.strftime("%Y%m%d-%H%M%S")
 _TEMP_DIR = PROJECT_DIR / "dist" / f".build_{_BUILD_TAG}"
 
-# 获取 maa 包路径（包含原生 DLL）
-_maa_path = subprocess.run(
-    [sys.executable, "-c", "import maa, os; print(os.path.dirname(maa.__file__))"],
-    capture_output=True, text=True, check=True
-).stdout.strip()
-MAA_BIN = Path(_maa_path) / "bin"
-MAA_BIN_GLOB = f"{MAA_BIN}{os.sep}*"
 
 # 清理旧的构建产物（使用 PowerShell 避免权限问题）
 _clean_old = [
@@ -50,11 +43,6 @@ hidden_imports = [
     "macro_engine.models", "macro_engine.recorder",
     "macro_engine.runtime", "macro_engine.storage",
     "macro_engine.window_guard",
-    # maa 子模块
-    "maa", "maa.agent", "maa.agent.agent_server", "maa.context",
-    "maa.controller", "maa.custom_action", "maa.custom_recognition",
-    "maa.define", "maa.resource", "maa.tasker", "maa.toolkit",
-    "maa.library",
     # 其他可能动态导入的
     "PIL._tkinter_finder",
 ]
@@ -64,7 +52,6 @@ collect_all = [
     "qfluentwidgets",
     "bilibili_api",
     "pystray",
-    "pip",
 ]
 
 # 需要包含的额外数据文件
@@ -84,7 +71,6 @@ cmd = [
     "--windowed",  # 无控制台窗口
     "--name", "Gacha-Game-Helper",
     # maa 原生 DLL 作为二进制依赖
-    "--add-binary", f"{MAA_BIN_GLOB};maa/bin",
     # 添加数据文件
 ]
 for src, dst in datas:
@@ -98,7 +84,7 @@ for mod in hidden_imports:
 # 排除不必要的包，减少体积
 excludes = [
     "matplotlib", "scipy", "pandas", "notebook", "jupyter",
-    "setuptools", "hypothesis", "sphinx", "docutils",
+    "setuptools", "pip", "hypothesis", "sphinx", "docutils",
     "tkinter.test", "unittest",
 ]
 for mod in excludes:
