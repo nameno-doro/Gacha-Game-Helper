@@ -207,6 +207,28 @@ class BeginRecordingInjectionTests(unittest.TestCase):
         # 核心断言：start() 之后注入的原点未被重置清空
         self.assertEqual(recorder.window_origin, (200, 150))
 
+    def test_begin_recording_uses_explicit_target_handle(self):
+        """UI 锁定窗口句柄后，录制服务不应再次读取其它前台窗口。"""
+        import macro_service as ms_mod
+
+        service = ms_mod.MacroService(base_dir=Path(tempfile.mkdtemp()))
+        selected = type("Info", (), {
+            "handle": 42, "title": "Game", "class_name": "GameClass", "process_id": 1,
+            "process_name": "game.exe", "width": 800, "height": 600,
+            "screen_width": 1920, "screen_height": 1080, "dpi": 96,
+            "window_left": 100, "window_top": 80,
+        })()
+        calls = []
+        service.guard.describe = lambda handle: calls.append(handle) or selected
+        service.guard.foreground = lambda: (_ for _ in ()).throw(AssertionError("不应读取未锁定的前台窗口"))
+        recorder = service.recorder
+        recorder.start = lambda: None
+        recorder._keyboard_hook = 1
+        recorder._mouse_hook = 1
+        ok, _ = service.begin_recording(target_handle=42)
+        self.assertTrue(ok)
+        self.assertEqual(calls, [42])
+
 
 class HookCleanupTests(unittest.TestCase):
     """录制器多次 start/stop 循环的钩子清理。"""

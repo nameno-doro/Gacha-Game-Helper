@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QTimer, Qt, Signal
-from PySide6.QtWidgets import QApplication, QAbstractScrollArea, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QAbstractScrollArea, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel, CardWidget, FluentIcon, FluentWindow, InfoBar, InfoBarPosition, PrimaryPushButton,
     PushButton, SettingCardGroup, StrongBodyLabel, SwitchSettingCard, TableWidget, TitleLabel,
@@ -141,6 +141,11 @@ class MainWindow(FluentWindow):
         self.version_status: dict[str, str] = {}
         self._quitting = False
         self._calendar_syncing = False
+        # 宏录制前先锁定目标窗口，避免延迟倒计时结束时误抓到总控台或其它窗口。
+        self._record_target_handle: int | None = None
+        self._record_target_info = None
+        self._record_target_game_id = ""
+        self._record_target_capture_pending = False
         self.tray = TrayService("手游脚本总控台", self._restore_from_tray, self._quit_from_tray)
         self.games = []
         self.setWindowTitle(f"手游脚本总控台 {VERSION_LABEL}")
@@ -245,6 +250,12 @@ class MainWindow(FluentWindow):
         run_toolbar.addWidget(self.games_task_combo)
         run_toolbar.addWidget(selected)
         game_tools_card.content.addLayout(run_toolbar)
+        self.online_progress_bar = QProgressBar(self.games_page)
+        self.online_progress_bar.setRange(0, 0)
+        self.online_progress_bar.setFormat("在线导入处理中…")
+        self.online_progress_bar.setTextVisible(True)
+        self.online_progress_bar.setVisible(False)
+        game_tools_card.content.addWidget(self.online_progress_bar)
         self.games_page.content.addWidget(game_tools_card)
         self.games_table = TableWidget(self.games_page)
         self.games_table.setColumnCount(7)
@@ -253,7 +264,7 @@ class MainWindow(FluentWindow):
         self.games_table.setAlternatingRowColors(True)
         self.games_table.horizontalHeader().setStretchLastSection(True)
         self.games_table.itemChanged.connect(self._on_game_item_changed)
-        self.games_table.currentCellChanged.connect(self._show_game_detail)
+        self.games_table.currentCellChanged.connect(self._on_game_selection_changed)
         game_splitter = QSplitter(Qt.Orientation.Horizontal, self.games_page)
         game_splitter.addWidget(self.games_table)
         detail_panel = QFrame(game_splitter)
@@ -352,6 +363,25 @@ class MainWindow(FluentWindow):
         record_settings.addStretch(1)
         macro_action_card.content.addLayout(macro_tools)
         macro_action_card.content.addLayout(record_settings)
+
+        # 录制绑定目标：在宏库内显式选择游戏并锁定当前游戏窗口。
+        record_target_row = QHBoxLayout()
+        record_target_row.addWidget(QLabel("绑定游戏", self.macros_page))
+        self.record_game_combo = NoWheelComboBox(self.macros_page)
+        self.record_game_combo.setMinimumWidth(180)
+        self.record_game_combo.currentIndexChanged.connect(self._on_record_game_changed)
+        record_target_row.addWidget(self.record_game_combo)
+        self.record_target_label = BodyLabel("当前选中游戏窗口：未绑定，请先选择目标窗口", self.macros_page)
+        self.record_target_label.setWordWrap(True)
+        record_target_row.addWidget(self.record_target_label, 1)
+        self.capture_record_target_btn = PushButton(FluentIcon.GAME, "选择当前游戏窗口（3秒）", self.macros_page)
+        self.capture_record_target_btn.setToolTip("点击后 3 秒内切换到游戏窗口，系统会锁定当时的前台窗口")
+        self.capture_record_target_btn.clicked.connect(self.capture_record_target)
+        record_target_row.addWidget(self.capture_record_target_btn)
+        self.clear_record_target_btn = PushButton(FluentIcon.CANCEL, "清除绑定", self.macros_page)
+        self.clear_record_target_btn.clicked.connect(self._clear_record_target)
+        record_target_row.addWidget(self.clear_record_target_btn)
+        macro_action_card.content.addLayout(record_target_row)
         self.macros_page.content.addWidget(macro_action_card)
         self.macros_table = TableWidget(self.macros_page)
         self.macros_table.setColumnCount(6)
@@ -408,7 +438,11 @@ class MainWindow(FluentWindow):
         self.calendar_page.content.addLayout(calendar_tools)
         self.calendar_status_label = BodyLabel("", self.calendar_page)
         self.calendar_page.content.addWidget(self.calendar_status_label)
-        self.calendar_gantt = GanttTimeline(self._show_calendar_event, self.calendar_page)
+        self.calendar_gantt = GanttTimeline(
+            self._show_calendar_event,
+            self.calendar_page,
+            self._hide_calendar_event,
+        )
         # 日历内部使用甘特图自己的滚动条承载事件行；固定外框高度，
         # 避免读取/筛选动态后根据 sceneRect 重新计算总窗口高度。
         self.calendar_gantt.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -581,6 +615,24 @@ class MainWindow(FluentWindow):
             )
             self.games_table.setCellWidget(row, 2, group_combo)
         self._loading_games = False
+        # 宏库的录制游戏选择与游戏库当前行保持同步；如果当前行不存在则保留原选择。
+        record_game_id = self.record_game_combo.currentData()
+        if not record_game_id:
+            selected_game = self._selected_game()
+            record_game_id = selected_game.id if selected_game else ""
+        self.record_game_combo.blockSignals(True)
+        self.record_game_combo.clear()
+        for game in self.games:
+            self.record_game_combo.addItem(game.name, game.id)
+        selected_index = self.record_game_combo.findData(record_game_id)
+        if selected_index < 0 and self.record_game_combo.count():
+            selected_index = 0
+        if selected_index >= 0:
+            self.record_game_combo.setCurrentIndex(selected_index)
+        self.record_game_combo.blockSignals(False)
+        self._update_record_target_label()
+        if self._record_target_game_id and self.record_game_combo.currentData() != self._record_target_game_id:
+            self._clear_record_target()
         options = self.library.task_options(self.games)
         for combo in (self.overview_task_combo, self.games_task_combo):
             current = combo.currentText() or "使用游戏默认任务"
@@ -611,11 +663,31 @@ class MainWindow(FluentWindow):
         if self._loading_games:
             return
         self.library.update_game(game_id, {"concurrent_group": value})
+        old_pre_launch = ""
         for game in self.games:
             if game.id == game_id:
+                old_pre_launch = game.pre_launch
                 game.concurrent_group = value
                 break
         self._show_game_detail(self.games_table.currentRow(), 2)
+
+        # 改为 mumu 组但 pre_launch 为空时自动触发模拟器检测
+        if "mumu" in value and not old_pre_launch:
+            threading.Thread(target=self._auto_detect_mumu, args=(game_id,), daemon=True).start()
+
+    def _auto_detect_mumu(self, game_id: str) -> None:
+        """后台检测 MuMu 模拟器，找到后询问用户是否自动配置前置启动。"""
+        import mumu_detector
+        install = mumu_detector.detect_installation()
+        if install is None:
+            return
+        instances = mumu_detector.list_vm_instances(install)
+        if not instances:
+            return
+        game_name = next((g.name for g in self.games if g.id == game_id), game_id)
+        # 用 QTimer 把弹窗调度到主线程（避免 Qt 线程安全问题）
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, lambda: self._show_mumu_dialog(game_id, game_name, install, instances))
 
     @safe_slot
     def start_checked(self) -> None:
@@ -713,6 +785,111 @@ class MainWindow(FluentWindow):
         row = self.games_table.currentRow()
         return self.games[row] if 0 <= row < len(self.games) else None
 
+    def _selected_record_game(self):
+        game_id = self.record_game_combo.currentData() if hasattr(self, "record_game_combo") else None
+        if game_id:
+            return next((game for game in self.games if game.id == game_id), None)
+        return self._selected_game()
+
+    def _on_game_selection_changed(self, row: int, column: int, *_args) -> None:
+        self._show_game_detail(row, column)
+        if not hasattr(self, "record_game_combo") or not 0 <= row < len(self.games):
+            return
+        game_id = self.games[row].id
+        index = self.record_game_combo.findData(game_id)
+        if index >= 0 and self.record_game_combo.currentIndex() != index:
+            self.record_game_combo.setCurrentIndex(index)
+
+    def _on_record_game_changed(self, *_args) -> None:
+        """切换录制绑定游戏时清除旧窗口，防止把宏保存到错误的游戏下。"""
+        game_id = self.record_game_combo.currentData() if hasattr(self, "record_game_combo") else None
+        if self._record_target_game_id and game_id != self._record_target_game_id:
+            self._clear_record_target()
+        elif not self._record_target_handle:
+            self._update_record_target_label()
+
+    def _update_record_target_label(self) -> None:
+        game = self._selected_record_game()
+        game_name = game.name if game else "未选择游戏"
+        info = self._record_target_info
+        if not info or not self._record_target_handle:
+            self.record_target_label.setText(
+                f"当前选中游戏窗口：{game_name} / 未绑定，请点击“选择当前游戏窗口（3秒）”"
+            )
+            return
+        title = info.title or "无标题窗口"
+        process = info.process_name or "未知进程"
+        class_name = info.class_name or "未知类名"
+        self.record_target_label.setText(
+            f"当前选中游戏窗口：{game_name} ｜ {title} ｜ 进程：{process} ｜ 类名：{class_name} ｜ 句柄：0x{int(info.handle):X}"
+        )
+
+    @safe_slot
+    def capture_record_target(self) -> None:
+        """倒计时后读取前台窗口，并将其作为本次录制的固定目标。"""
+        if self._record_target_capture_pending:
+            return
+        game = self._selected_record_game()
+        if game is None:
+            self._info("请选择绑定游戏", "请先在宏库中选择要录制宏的游戏")
+            return
+        # 重新选择期间不保留旧句柄，避免用户误以为新倒计时已经完成绑定。
+        self._clear_record_target()
+        self._record_target_capture_pending = True
+        self.capture_record_target_btn.setEnabled(False)
+        self.record_target_label.setText(
+            f"当前选中游戏窗口：请在 3 秒内切换到“{game.name}”，倒计时结束后自动锁定前台窗口"
+        )
+        QTimer.singleShot(3000, self._finish_capture_record_target)
+
+    def _finish_capture_record_target(self) -> None:
+        self._record_target_capture_pending = False
+        self.capture_record_target_btn.setEnabled(True)
+        game = self._selected_record_game()
+        target = self.macro_service.guard.foreground()
+        if game is None or target is None:
+            self._clear_record_target()
+            self._info("选择窗口失败", "未找到前台窗口，请重新选择游戏窗口")
+            return
+
+        # 不允许把总控台自身绑定成游戏窗口。
+        try:
+            main_handle = int(self.winId())
+        except (TypeError, ValueError):
+            main_handle = 0
+        if main_handle and int(target.handle) == main_handle:
+            self._clear_record_target()
+            self._info("选择窗口失败", "当前前台是总控台，请在倒计时结束前切换到游戏窗口")
+            return
+
+        expected_processes = {
+            os.path.basename(str(name)).lower()
+            for name in getattr(game, "game_process_names", [])
+            if str(name).strip()
+        }
+        actual_process = os.path.basename(str(target.process_name or "")).lower()
+        if expected_processes and actual_process not in expected_processes:
+            self._clear_record_target()
+            self._info(
+                "游戏窗口不匹配",
+                f"当前窗口进程为“{target.process_name or '未知'}”，不在“{game.name}”配置的游戏进程名中。\n"
+                "请重新选择，或先在游戏库配置正确的游戏进程名。",
+            )
+            return
+
+        self._record_target_handle = int(target.handle)
+        self._record_target_info = target
+        self._record_target_game_id = game.id
+        self._update_record_target_label()
+        self._info("目标窗口已绑定", f"录制宏将绑定到：{target.title or target.process_name or '当前窗口'}")
+
+    def _clear_record_target(self) -> None:
+        self._record_target_handle = None
+        self._record_target_info = None
+        self._record_target_game_id = ""
+        if hasattr(self, "record_target_label"):
+            self._update_record_target_label()
+
     def _sync_task_selection(self, value: str) -> None:
         sender = self.sender()
         target = self.games_task_combo if sender is self.overview_task_combo else self.overview_task_combo
@@ -774,18 +951,40 @@ class MainWindow(FluentWindow):
         form = QFormLayout(dialog)
         fields = {}
         for key, label, value in (
-            ("name", "名称", game.name), ("path", "脚本路径", game.path),
+            ("name", "名称", game.name),
+            ("path", "脚本路径", game.path),
             ("start_type", "启动类型（auto/gui/batch）", game.start_type),
-            ("launch_file", "启动文件", game.launch_file), ("launch_args", "启动参数", game.launch_args),
-            ("default_task", "默认任务", game.default_task), ("task_profiles", "任务配置 JSON", json.dumps(game.task_profiles, ensure_ascii=False)),
+            ("launch_file", "启动文件", game.launch_file),
+            ("launch_args", "启动参数", game.launch_args),
+            ("default_task", "默认任务", game.default_task),
+            ("task_profiles", "任务配置 JSON", json.dumps(game.task_profiles, ensure_ascii=False)),
             ("pre_launch", "前置启动命令", game.pre_launch),
             ("launch_macro", "启动宏路径（相对路径，可用录制按钮自动填）", game.launch_macro),
-            ("batch_group", "批次分组", game.batch_group), ("github_repo", "GitHub 仓库（owner/repo）", game.github_repo),
+            ("batch_group", "批次分组", game.batch_group),
+            ("github_repo", "GitHub 仓库（owner/repo）", game.github_repo),
             ("game_process_names", "游戏进程名（逗号分隔）", ", ".join(game.game_process_names)),
             ("update_exclude", "更新排除项（逗号分隔）", ", ".join(game.update_exclude)),
         ):
-            fields[key] = QLineEdit(str(value), dialog)
-            form.addRow(label, fields[key])
+            if key in ("path", "launch_file", "pre_launch", "launch_macro"):
+                # 文件/目录路径字段：带浏览按钮的复合控件
+                container = QWidget(dialog)
+                layout = QHBoxLayout(container)
+                layout.setContentsMargins(0, 0, 0, 0)
+                edit = QLineEdit(str(value), container)
+                layout.addWidget(edit)
+                btn = QPushButton("浏览...", container)
+                if key == "path":
+                    btn.clicked.connect(lambda e=edit: e.setText(
+                        QFileDialog.getExistingDirectory(dialog, "选择脚本目录", e.text() or ".")))
+                else:
+                    btn.clicked.connect(lambda e=edit: e.setText(
+                        QFileDialog.getOpenFileName(dialog, "选择文件", e.text() or ".")[0]))
+                layout.addWidget(btn)
+                fields[key] = edit
+                form.addRow(label, container)
+            else:
+                fields[key] = QLineEdit(str(value), dialog)
+                form.addRow(label, fields[key])
         group_values = ["mumu模拟器（并行）", "mumu模拟器（独立）", "客户端（并行）", "客户端（独立）"]
         group_combo = NoWheelComboBox(dialog)
         group_combo.addItems(group_values)
@@ -1032,6 +1231,9 @@ class MainWindow(FluentWindow):
         if QMessageBox.question(self, "确认在线导入", prompt) != QMessageBox.StandardButton.Yes:
             return
         self._info("正在导入", "正在下载脚本、扫描配置并安装依赖，请等待。")
+        self.online_progress_bar.setRange(0, 0)
+        self.online_progress_bar.setFormat("在线导入处理中…")
+        self.online_progress_bar.setVisible(True)
         threading.Thread(target=self._online_import_worker, args=(game_name, candidate), daemon=True, name="script-import").start()
 
     def _online_import_worker(self, game_name: str, candidate: RepositoryCandidate) -> None:
@@ -1045,8 +1247,18 @@ class MainWindow(FluentWindow):
     def _on_online_import_progress(self, message: str) -> None:
         self.log_view.appendPlainText(message)
         self.overview_status.setText(message[-120:])
+        match = re.search(r"(?<!\d)(\d{1,3})%", message)
+        if match:
+            percent = max(0, min(100, int(match.group(1))))
+            self.online_progress_bar.setRange(0, 100)
+            self.online_progress_bar.setValue(percent)
+            self.online_progress_bar.setFormat("在线导入 %p%")
 
     def _on_online_import_finished(self, ok: bool, message: str) -> None:
+        self.online_progress_bar.setRange(0, 100)
+        self.online_progress_bar.setValue(100 if ok else self.online_progress_bar.value())
+        self.online_progress_bar.setFormat("在线导入完成" if ok else "在线导入失败")
+        QTimer.singleShot(2500, self.online_progress_bar.hide)
         if ok:
             self.reload_data()
             self._info("在线导入完成", message)
@@ -1108,6 +1320,7 @@ class MainWindow(FluentWindow):
         """
         # 异步运行检测避免阻塞 UI
         def _detect():
+            import mumu_detector
             install = mumu_detector.detect_installation()
             if install is None:
                 return  # 未检测到，静默跳过
@@ -1115,8 +1328,9 @@ class MainWindow(FluentWindow):
             if not instances:
                 return  # 无可用实例，静默跳过
 
-            # 在主线程弹窗询问
-            self._show_mumu_dialog(game_id, game_name, install, instances)
+            # 用 QTimer 把弹窗调度到主线程（避免 Qt 线程安全问题）
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, lambda: self._show_mumu_dialog(game_id, game_name, install, instances))
 
         threading.Thread(target=_detect, daemon=True).start()
 
@@ -1303,32 +1517,47 @@ class MainWindow(FluentWindow):
         self._record_game_id = self.games[row].id
         self._record_name = "launch"
         self._record_is_launch = True
+        # 启动宏通常绑定游戏平台窗口，不复用普通宏的旧目标；倒计时结束时会显式锁定当前前台窗口。
+        self._clear_record_target()
         self._info("准备录制启动宏", "请先手动打开游戏平台并定位到游戏图标页面。3 秒后开始录制，录制完成后游戏应已在前台。按 F7 或点击“停止录制（F7）”停止。")
         QTimer.singleShot(3000, self._start_delayed_recording)
 
     @safe_slot
     def record_macro(self) -> None:
-        row = self.games_table.currentRow()
-        if row < 0 or row >= len(self.games):
-            self._info("请选择游戏", "请先在游戏库选择要绑定宏的游戏")
+        game = self._selected_record_game()
+        if game is None:
+            self._info("请选择游戏", "请先在宏库中选择要绑定宏的游戏")
+            return
+        if not self._record_target_handle or self._record_target_game_id != game.id:
+            self._info("请先绑定游戏窗口", "请点击“选择当前游戏窗口（3秒）”，锁定目标游戏窗口后再录制")
             return
         name, accepted = QInputDialog.getText(self, "录制宏", "宏名称：")
         if not accepted:
             return
-        self._record_game_id = self.games[row].id
+        self._record_game_id = game.id
         self._record_name = name or "未命名宏"
         self._record_is_launch = False
-        self._info("准备录制", "3 秒内切换到游戏窗口；按 F7 或点击“停止录制（F7）”按钮停止，可点“暂停录制”暂停。")
+        self._info("准备录制", "目标窗口已锁定，3 秒后开始录制；按 F7 或点击“停止录制（F7）”按钮停止，可点“暂停录制”暂停。")
         QTimer.singleShot(3000, self._start_delayed_recording)
 
     def _start_delayed_recording(self) -> None:
         # 录制前读取界面开关，赋值给录制引擎
         self.macro_service.recorder.absolute_mode = self.abs_mode_check.isChecked()
         self.macro_service.recorder.record_mouse_move = self.record_move_check.isChecked()
-        started, message = self.macro_service.begin_recording()
+        target_handle = self._record_target_handle
+        if not target_handle:
+            # 启动宏沿用旧的倒计时流程，但仍把倒计时结束时的前台窗口显式传入服务。
+            target = self.macro_service.guard.foreground()
+            target_handle = int(target.handle) if target is not None else None
+        if not target_handle:
+            self._info("无法开始录制", "未找到录制目标窗口，请重新选择游戏窗口")
+            return
+        started, message = self.macro_service.begin_recording(target_handle=target_handle)
         if not started:
             self._info("无法开始录制", message)
             return
+        if self._record_target_handle == target_handle:
+            self._update_record_target_label()
         # 窗口相对坐标模式：若原点未注入（客户区原点为 0,0，窗口贴左上角或取值失败），
         # 提示用户但允许继续，避免阻塞录制流程
         if not self.abs_mode_check.isChecked():
@@ -1648,7 +1877,8 @@ class MainWindow(FluentWindow):
         try:
             from bili_tracker import BiliTracker, ConfigManager
             tracker = BiliTracker()
-            events = tracker.get_all_events()
+            all_events = tracker.get_all_events()
+            events = [event for event in all_events if not getattr(event, "calendar_hidden", False)]
             self.calendar_max_dynamics.blockSignals(True)
             self.calendar_max_dynamics.setValue(int(ConfigManager.load().get("max_dynamics", 30)))
             self.calendar_max_dynamics.blockSignals(False)
@@ -1656,6 +1886,7 @@ class MainWindow(FluentWindow):
                 event.game_id: tracker.get_game_name(event.game_id) for event in events
             }
         except Exception:
+            all_events = []
             events = []
             self.calendar_game_names = {}
         type_filter = self.calendar_type_filter.currentData() or ("all", "")
@@ -1694,11 +1925,43 @@ class MainWindow(FluentWindow):
         end = datetime.combine(self.calendar_end_date.date().toPython(), datetime.min.time())
         self.calendar_gantt.set_date_range(start, end)
         self.calendar_gantt.set_events(filtered, self.calendar_game_names)
-        self.calendar_status_label.setText(f"当前显示 {len(filtered)} 条，共缓存 {len(events)} 条事件")
+        hidden_count = len(all_events) - len(events)
+        hidden_suffix = f"（已隐藏 {hidden_count} 条）" if hidden_count else ""
+        self.calendar_status_label.setText(
+            f"当前显示 {len(filtered)} 条，共缓存 {len(all_events)} 条事件{hidden_suffix}"
+        )
         self.calendar_event_detail.setHtml(
             "<span style='color:#8a8f98'>点击甘特图中的事件可查看详情；B 站来源链接可直接打开。</span>"
             if filtered else "<span style='color:#8a8f98'>当前筛选条件下没有可显示的日历事件。</span>"
         )
+
+    def _hide_calendar_event(self, event: object) -> None:
+        """软删除日历事件：保留 B 站原文缓存，但从日历和通知中移除。"""
+        dynamic_id = str(getattr(event, "dynamic_id", ""))
+        if not dynamic_id:
+            return
+        title = str(getattr(event, "title", "未命名事件"))
+        reply = QMessageBox.question(
+            self,
+            "从日历隐藏事件",
+            f"确定要隐藏“{title[:80]}”吗？\n\n事件原文仍会保留，但之后不再显示在甘特图或参与信息推送。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            from bili_tracker import BiliTracker
+            changed = BiliTracker().set_calendar_hidden(dynamic_id, True)
+            if changed:
+                self.reload_calendar()
+                self.log_view.appendPlainText(f"日历：已隐藏事件 {dynamic_id}，缓存仍保留")
+                self._info("日历事件已隐藏", "该事件已从甘特图移除，也不会再参与信息推送。")
+            else:
+                self._info("日历事件未改变", "缓存中没有找到该事件，日历已刷新。")
+                self.reload_calendar()
+        except Exception as exc:
+            QMessageBox.warning(self, "隐藏失败", f"无法更新事件状态：{exc}")
 
     def _show_calendar_event(self, event: object) -> None:
         start_time = getattr(event, "ai_start", None) or getattr(event, "start_time", None)
@@ -1779,12 +2042,13 @@ class MainWindow(FluentWindow):
             from bili_tracker import BiliTracker
             tracker = BiliTracker()
             events = asyncio.run(tracker.sync(force=True))
-            summary = self.calendar_notifications.push_new_event_summary(events, tracker)
+            visible_events = [event for event in events if not getattr(event, "calendar_hidden", False)]
+            summary = self.calendar_notifications.push_new_event_summary(visible_events, tracker)
             config = self.service.load_all()
             tracker_state = config["state"].setdefault("bili_tracker", {})
             tracker_state["last_sync"] = datetime.now().isoformat()
             self.service.save_all(config)
-            self.calendar_sync_finished.emit(f"已同步 {len(events)} 条新事件：{summary}", announce)
+            self.calendar_sync_finished.emit(f"已同步 {len(visible_events)} 条新事件：{summary}", announce)
         except Exception as exc:
             self.calendar_sync_finished.emit("同步失败：" + str(exc), announce)
 

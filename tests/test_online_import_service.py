@@ -1,8 +1,8 @@
 import tempfile
 import unittest
 import json
+import io
 from pathlib import Path
-from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import game_wizard
@@ -24,23 +24,43 @@ class OnlineImportServiceTests(unittest.TestCase):
         self.assertEqual(urls[0], "https://github.com/owner/project.git")
         self.assertIn("https://ghfast.top/https://github.com/owner/project.git", urls)
 
+    def test_release_download_mirrors_are_configured_separately(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = OnlineImportService(Path(directory))
+            templates = service.release_mirror_templates()
+        self.assertIn("https://ghfast.top/{url}", templates)
+
     def test_clone_fallback_cleans_partial_directory_before_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             auto_dir = Path(directory) / "auto_mobilegame"
             auto_dir.mkdir()
             calls = []
 
-            def fake_run(command, **_kwargs):
+            class FakeProcess:
+                def __init__(self, returncode):
+                    self.stdout = io.StringIO("")
+                    self.returncode = returncode
+
+                def poll(self):
+                    return self.returncode
+
+                def kill(self):
+                    self.returncode = -9
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            def fake_popen(command, **_kwargs):
                 calls.append(command)
                 target = Path(command[-1])
                 if len(calls) == 1:
                     target.mkdir()
-                    return CompletedProcess(command, 1, "", "direct connection failed")
+                    return FakeProcess(1)
                 self.assertFalse(target.exists())
                 target.mkdir()
-                return CompletedProcess(command, 0, "", "")
+                return FakeProcess(0)
 
-            with patch.object(game_wizard, "AUTO_MOBILEGAME_DIR", auto_dir), patch.object(game_wizard.subprocess, "run", side_effect=fake_run):
+            with patch.object(game_wizard, "AUTO_MOBILEGAME_DIR", auto_dir), patch.object(game_wizard.subprocess, "Popen", side_effect=fake_popen):
                 repo_path, message = game_wizard.clone_repo_with_fallback(
                     "owner/project",
                     ["https://github.com/owner/project.git", "https://mirror.example/owner/project.git"],

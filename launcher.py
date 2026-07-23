@@ -18,6 +18,7 @@ import ai_analyzer
 import game_wizard
 import load_monitor
 import log_scanner
+import mumu_detector
 import process_manager
 import update_checker
 import updater
@@ -31,7 +32,11 @@ from bili_tracker import BiliTracker, CalendarWindow, ConfigManager as BiliConfi
 # ---------------------------------------------------------------------------
 # Paths & constants
 # ---------------------------------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
+# 项目根目录：EXE（PyInstaller 打包）下指向 EXE 所在目录，开发环境下指向项目根目录
+if getattr(sys, 'frozen', False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
 APP_DIR = BASE_DIR / "auto_mobilegame"
 CONFIG_DIR = BASE_DIR / "config"
 CONFIG_FILE = CONFIG_DIR / "games.json"
@@ -568,6 +573,20 @@ class LauncherApp:
                    command=lambda g=gid, v=concur_var: self._save_game_field(g, "concurrent_group", v.get())
                    ).pack(side="left")
 
+        # Row 1b: pre_launch 编辑 + MuMu 检测
+        row1b = ttk.Frame(self.detail_editor)
+        row1b.pack(fill="x", pady=(0, 3))
+        ttk.Label(row1b, text="启动命令:").pack(side="left")
+        pre_var = tk.StringVar(value=game.pre_launch)
+        pre_entry = ttk.Entry(row1b, textvariable=pre_var, width=28)
+        pre_entry.pack(side="left", padx=(4, 4))
+        ttk.Button(row1b, text="保存", width=4,
+                   command=lambda g=gid, v=pre_var: self._save_game_field(g, "pre_launch", v.get())
+                   ).pack(side="left")
+        ttk.Button(row1b, text="🖥️ MuMu 检测", width=12,
+                   command=lambda g=gid, pre_v=pre_var, concur_v=concur_var: self._detect_mumu(g, pre_v, concur_v)
+                   ).pack(side="left", padx=(6, 0))
+
         # Row 2: 关闭进程名（逗号分隔）
         row2 = ttk.Frame(self.detail_editor)
         row2.pack(fill="x", pady=(0, 3))
@@ -637,6 +656,136 @@ class LauncherApp:
         self._render_detail(self.games[target])
         # Select the moved game
         self.tree.selection_set(self.games[target].id)
+
+    def _detect_mumu(self, game_id: str,
+                     pre_var: tk.StringVar,
+                     concur_var: tk.StringVar) -> None:
+        """MuMu 检测按钮回调：检测安装 → 选择实例 → 填入配置。"""
+        game = self._find_game_by_id(game_id)
+        if not game:
+            return
+
+        # Step 1: 检测安装
+        self.append_log(f"[MuMu] 正在检测 MuMu 模拟器...")
+        install = mumu_detector.detect_installation()
+        if install is None:
+            messagebox.showwarning(
+                "未检测到 MuMu 模拟器",
+                "未能找到 MuMu 模拟器安装路径。\n\n"
+                "请确认：\n"
+                "1. MuMu 模拟器已正确安装\n"
+                "2. 已至少启动过一次 MuMuManager.exe\n\n"
+                "你也可以手动在「启动命令」字段填入：\n"
+                "<MuMu安装目录>\\nx_main\\MuMuManager.exe launch --vmindex 0"
+            )
+            return
+
+        # Step 2: 查询实例列表
+        instances = mumu_detector.list_vm_instances(install)
+        if not instances:
+            messagebox.showwarning(
+                "未找到 MuMu 实例",
+                f"已在 {install.install_path} 找到 MuMu 模拟器，\n"
+                f"但未能获取实例列表（没有 VM 实例或无权限）。\n\n"
+                f"将使用默认实例 (index=0)。"
+            )
+            chosen_index = 0
+        else:
+            # Step 3: 用户选择实例
+            chosen_index = self._ask_vm_instance(instances)
+            if chosen_index is None:
+                return  # 用户取消
+
+        # Step 4: 生成启动命令并保存
+        cmd = mumu_detector.launch_command(install, chosen_index)
+        pre_var.set(cmd)
+        self._save_game_field(game_id, "pre_launch", cmd)
+
+        # 自动设置并发分组为 mumu
+        mumu_group = "mumu模拟器（并行）"
+        concur_var.set(mumu_group)
+        self._save_game_field(game_id, "concurrent_group", mumu_group)
+
+        self.append_log(
+            f"[MuMu] ✓ 已配置: {install.install_path} (VM {chosen_index})"
+        )
+        messagebox.showinfo(
+            "MuMu 配置完成",
+            f"已自动填入以下配置：\n\n"
+            f"启动命令: {cmd}\n"
+            f"并发分组: {mumu_group}\n\n"
+            f"安装路径: {install.install_path}\n"
+            f"VM 实例: {chosen_index} ({instances[chosen_index].name if chosen_index < len(instances) else ''})"
+        )
+
+    def _ask_vm_instance(self, instances: list[mumu_detector.MuMuVMInstance]
+                         ) -> int | None:
+        """弹出实例选择对话框，返回用户选择的 VM index，取消返回 None。"""
+        import tkinter.simpledialog as sd
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("选择 MuMu 实例")
+        dialog.geometry("460x300")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+
+        ttk.Label(dialog, text="检测到以下 MuMu 虚拟机实例，请选择要启动的：",
+                  wraplength=420).pack(pady=(12, 6))
+
+        frame = ttk.Frame(dialog)
+        frame.pack(fill="both", expand=True, padx=12, pady=6)
+
+        # 表格
+        columns = ("index", "name", "status")
+        tree = ttk.Treeview(frame, columns=columns, show="headings",
+                            height=6, selectmode="browse")
+        tree.heading("index", text="编号")
+        tree.heading("name", text="名称")
+        tree.heading("status", text="状态")
+        tree.column("index", width=50, anchor="center")
+        tree.column("name", width=240)
+        tree.column("status", width=100, anchor="center")
+
+        for inst in instances:
+            status = "● 运行中" if inst.running else "○ 已停止"
+            tree.insert("", "end", values=(inst.index, inst.name, status))
+
+        # 默认选中第一个正在运行的，否则选第一个
+        default_idx = 0
+        for i, inst in enumerate(instances):
+            if inst.running:
+                default_idx = i
+                break
+        tree.selection_set(tree.get_children()[default_idx])
+        tree.focus(tree.get_children()[default_idx])
+
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        scrollbar.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=scrollbar.set)
+
+        result: int | None = None
+
+        def on_ok():
+            nonlocal result
+            sel = tree.selection()
+            if sel:
+                values = tree.item(sel[0], "values")
+                result = int(values[0])
+            dialog.destroy()
+
+        def on_cancel():
+            dialog.destroy()
+
+        btn_frame = ttk.Frame(dialog)
+        btn_frame.pack(pady=(6, 12))
+        ttk.Button(btn_frame, text="取消", command=on_cancel).pack(side="left", padx=6)
+        ttk.Button(btn_frame, text="✓ 确认选择", command=on_ok).pack(side="left", padx=6)
+
+        dialog.protocol("WM_DELETE_WINDOW", on_cancel)
+        dialog.wait_window()
+        return result
 
     def _delete_game(self, game_id: str) -> None:
         """确认后从所有配置中删除游戏引用（不删实际脚本文件）。"""

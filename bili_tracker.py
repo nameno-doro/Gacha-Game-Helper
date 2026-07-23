@@ -66,6 +66,7 @@ class GameUpdateEvent:
     ai_summary: Optional[str] = None        # AI 摘要（<15字）
     ai_start: Optional[datetime] = None     # AI 修正的起始时间
     ai_end: Optional[datetime] = None       # AI 修正的结束时间
+    calendar_hidden: bool = False           # 软删除：保留缓存，但不参与日历和通知
 
 
 # ---------------------------------------------------------------------------
@@ -315,22 +316,63 @@ class EventParser:
     ]
     VERSION_KEYWORDS = [
         "新版本", "版本更新", "全新版本",
-        "版本", "资料片",
+        "版本上线", "版本开启", "版本预告", "版本前瞻", "资料片",
+        "大型更新", "重大更新", "更新公告",
     ]
     ACTIVITY_KEYWORDS = [
         "活动开启", "活动上线", "活动开放",
-        "活动时间", "限时活动", "主题活动",
+        "活动时间", "活动期间", "限时活动", "主题活动",
         "庆典活动", "签到活动", "福利活动",
         "开启时间", "活动内容",
         # 卡池/祈愿类
-        "限时UP", "卡池开启", "祈愿",
-        "限时招募", "招募开放", "即将登场",
+        "限时UP", "卡池", "卡池开启", "祈愿",
+        "限时招募", "招募开放", "即将登场", "唤取", "寻访",
         # 挑战/副本类
-        "挑战开启", "副本开启", "活动关卡",
+        "挑战开启", "副本开启", "活动关卡", "限时玩法", "限时挑战",
         # 通用活动短语
         "今日开启", "正式开启", "即将开启",
-        "上线时间",
+        "上线时间", "测试开启", "测试结束", "测试资格", "预下载",
+        "预约开启", "创作征集", "直播开启", "评论区活动",
+        "时装上架", "皮肤售卖", "周边售卖",
     ]
+
+    # 分类不能只依赖关键词列表：B站官方动态常在末尾附带“全新版本已上线”
+    # 的固定下载尾巴，也会把版本号放在话题标签里。以下正则只匹配正文中
+    # 具有事件语义的表达，避免这些噪声把活动/角色展示误判成版本更新。
+    MAINTENANCE_PATTERNS = (
+        r"(?:停机|停服)(?:维护|更新)?",
+        r"(?:例行|常规|临时|紧急|服务器)?维护(?:公告|时间|说明|补偿|结束|完成)(?!后)",
+        r"更新维护(?:公告|时间|说明|补偿)(?!后)",
+        r"(?:热更|热修复|闪断更新|问题修复|修复公告|已知问题|异常公告|故障补偿)",
+        r"服务器(?:将)?(?:关闭|停机|维护)",
+    )
+    VERSION_PATTERNS = (
+        r"(?:新|全新|大型|重大)版本",
+        r"版本(?:更新|上线|开启|预告|前瞻|内容|说明|公告|福利)",
+        r"版本[^\n]{0,12}(?:预告|前瞻|PV)",
+        r"版本[^\n]{0,24}(?:即将|正式|现已)?(?:开启|上线|更新)",
+        r"\d+(?:\.\d+){1,3}\s*版本[^\n。]{0,24}(?:开启|上线)",
+        r"(?:资料片|大型更新|重大更新)",
+    )
+    ACTIVITY_PATTERNS = (
+        r"活动(?:开启|上线|开放|时间|期间|公告|奖励|规则|说明|预告)",
+        r"(?:游戏内活动|活动玩法|活动说明|活动预告)",
+        r"(?:限时|主题|庆典|签到|福利|联动|特别)[^\n]{0,8}活动",
+        r"(?:卡池|祈愿|招募|唤取|寻访|抽取|召唤|构建|调度)(?:开启|开放|上线|时间|活动)?",
+        r"(?:挑战|副本|关卡|玩法)(?:开启|上线|开放|期间)",
+        r"(?:测试)(?:开启|结束|招募|资格|时间|期间)",
+        r"预下载|预约(?:开启|活动)?|创作(?:征集|激励)|投稿|发货",
+        r"评论区(?:留言|打卡|活动)|直播(?:开启|预约)",
+        r"(?:时装|皮肤|装扮)(?:[^，,\n]{0,12})(?:上架|售卖|发售|预售|开放)",
+        r"(?:售卖|上架|发售|预售)时间",
+        r"(?:周边|限定装扮)(?:上架|售卖|发售|制作|计划)|(?:线下|演唱会|音乐会|漫展|展会|见面会)",
+        r"角色(?:展示|介绍)",
+    )
+    DISPLAY_ONLY_PATTERNS = (
+        r"过场动画", r"剧情动画", r"战斗演示", r"角色(?:展示|介绍)",
+        r"立绘", r"壁纸", r"主题曲", r"宣传片",
+    )
+
     # 抽奖排除正则：纯抽奖/转发抽奖动态，无实际更新内容时跳过
     EXCLUDE_PATTERNS = [
         r"互动抽奖",           # 转发抽奖标签
@@ -339,22 +381,36 @@ class EventParser:
         r"截止至.*?(?:日|号)\s*\d{1,2}:\d{2}",  # 抽奖截止时间
     ]
 
-    DATE_PATTERNS = [
-        # 2026年7月15日4:00～2026年8月5日3:59 (带年份完整日期范围)
-        r"(\d{4})年(\d{1,2})月(\d{1,2})日?\s*(\d{1,2})?[：:时]?(\d{2})?\s*[～~至\-]\s*(\d{4})年(\d{1,2})月(\d{1,2})日?\s*(\d{1,2})?[：:时]?(\d{2})?",
-        # 7月10日 06:00 - 7月10日 12:00 (无年份日期范围)
-        r"(\d{1,2})月(\d{1,2})[日号]?\s*(\d{1,2})?[：:时点](\d{2})?\s*[至\-~～]\s*(\d{1,2})月(\d{1,2})[日号]?\s*(\d{1,2})?[：:时点](\d{2})?",
-        # 即日~8月12日 (无起始日期，起始为今天)
-        r"(即日[起至]?|今日[起至]?|即刻[起至]?)\s*[～~至\-]\s*(\d{1,2})月(\d{1,2})[日号]?\s*(\d{1,2})?[：:时点]?(\d{2})?",
-        # 即日起至2026年7月27日 (含年份结束日期，起始为今天)
-        r"(即日[起至]?|今日[起至]?|即刻[起至]?)\s*[～~至\-]\s*(\d{4})年(\d{1,2})月(\d{1,2})[日号]?\s*(\d{1,2})?[：:时点]?(\d{2})?",
-        # 7月10日
-        r"(\d{1,2})月(\d{1,2})[日号]?",
-        # 2026-07-10 或 2026/07/10
-        r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日号]?\s*(\d{1,2})?[：:时]?(\d{2})?",
-        # 预计于7月10日
-        r"[约预](?:定于|计于|在)?(\d{1,2})月(\d{1,2})[日号]",
-    ]
+    # 一个日期 token 覆盖中文、斜线/短横线日期，以及“上午11点”“07:50”
+    # 等时间写法。用 finditer 先收集日期，再根据两个 token 之间的“至/～/—”
+    # 或“结束/持续”等语义判断范围，避免依赖脆弱的固定分组下标。
+    DATE_TOKEN_PATTERN = re.compile(
+        r"(?<![\dA-Za-z])"
+        r"(?:(?P<year>\d{4})\s*(?:年|[-/.])\s*)?"
+        r"(?P<month>\d{1,2})\s*(?:月|[-/.])\s*(?P<day>\d{1,2})\s*(?:日|号)?"
+        r"(?!\s*版本)"
+        r"(?:[ \t]*(?:[（(][一二三四五六日天0-9]+[）)])?)?"
+        r"(?:[ \t]*(?:(?P<period>凌晨|早上|上午|中午|下午|傍晚|晚上|夜间)[ \t]*)?"
+        r"(?P<hour>\d{1,2})[ \t]*"
+        r"(?:(?::|：)[ \t]*(?P<minute_colon>\d{1,2})"
+        r"|(?:时|点)(?:[ \t]*(?P<minute_cn>\d{1,2})[ \t]*分?)?)?)?",
+        re.IGNORECASE,
+    )
+    DURATION_PATTERN = re.compile(
+        r"(?:持续|为期|历时|连续|共计|开放|有效期|活动时长|维护时长|预计(?:维护)?)"
+        r"(?:时间)?[ \t]*[：:为约大约]*[ \t]*"
+        r"(?P<value>\d+(?:\.\d+)?)\s*(?:个)?"
+        r"(?P<unit>天|日|小时|小時|时|分钟|分)",
+        re.IGNORECASE,
+    )
+    SAME_DAY_END_PATTERN = re.compile(
+        r"[ \t]*(?:[～~至到—–\-])[ \t]*"
+        r"(?:(?P<period>凌晨|早上|上午|中午|下午|傍晚|晚上|夜间)[ \t]*)?"
+        r"(?P<hour>\d{1,2})[ \t]*"
+        r"(?:(?::|：)[ \t]*(?P<minute_colon>\d{1,2})"
+        r"|(?:时|点)(?:[ \t]*(?P<minute_cn>\d{1,2})[ \t]*分?)?)",
+        re.IGNORECASE,
+    )
 
     @staticmethod
     def parse_all(dynamics: list[RawDynamic]) -> list[GameUpdateEvent]:
@@ -382,20 +438,49 @@ class EventParser:
         if not text:
             return None
 
-        # 判断事件类型（优先级：maintenance > version > activity）
-        is_maintenance = any(kw in text for kw in EventParser.MAINTENANCE_KEYWORDS)
-        is_version = any(kw in text for kw in EventParser.VERSION_KEYWORDS) and not is_maintenance
-        is_activity = any(kw in text for kw in EventParser.ACTIVITY_KEYWORDS) and not is_maintenance and not is_version
+        # 先清理话题标签、链接和固定下载尾巴。否则“#3.5版本#”以及
+        # “全新版本已上线”的尾巴会覆盖正文真实的活动分类。
+        classification_text = EventParser._classification_text(text)
+        is_maintenance = EventParser._matches_any(
+            EventParser.MAINTENANCE_PATTERNS, classification_text
+        )
+        is_version = EventParser._matches_any(
+            EventParser.VERSION_PATTERNS, classification_text
+        )
+        is_activity = EventParser._matches_any(
+            EventParser.ACTIVITY_PATTERNS, classification_text
+        )
 
+        display_only = EventParser._matches_any(
+            EventParser.DISPLAY_ONLY_PATTERNS, classification_text
+        )
+        if display_only and not is_maintenance and not is_version and not is_activity:
+            return None
         if not is_maintenance and not is_version and not is_activity:
             return None
 
+        version_preview = re.search(
+            r"版本(?:介绍|内容)?(?:预告|前瞻)|版本(?:预告|前瞻)\s*PV",
+            classification_text,
+            re.IGNORECASE,
+        )
+        version_announcement = re.search(
+            r"版本[^\n]{0,24}(?:即将|正式|现已)?(?:开启|上线|更新)",
+            classification_text,
+            re.IGNORECASE,
+        )
+
         if is_maintenance:
             event_type = "maintenance"
-        elif is_version:
+        elif is_version and (version_preview or version_announcement):
+            # “版本内容前瞻”本身是版本公告，即使正文提到“活动内容”也不
+            # 应降为活动。
             event_type = "version"
-        else:
+        elif is_activity:
+            # 正文有明确活动/卡池/测试时间时，活动优先于固定版本尾巴。
             event_type = "activity"
+        else:
+            event_type = "version"
 
         # 提取日期
         start_time, end_time = EventParser._extract_dates(text)
@@ -434,82 +519,152 @@ class EventParser:
     def _extract_dates(text: str) -> tuple[Optional[datetime], Optional[datetime]]:
         """从文本中提取时间信息"""
         now = datetime.now()
+        # 链接路径/查询参数里的数字（例如 /2026/07/21）不是活动日期。
+        normalized = re.sub(r"https?://\S+", " ", text, flags=re.IGNORECASE)
+        normalized = re.sub(r"[ \t]+", " ", normalized)
+        date_matches: list[tuple[re.Match[str], datetime]] = []
+        for match in EventParser.DATE_TOKEN_PATTERN.finditer(normalized):
+            parsed = EventParser._datetime_from_match(match, now.year)
+            if parsed is not None:
+                date_matches.append((match, parsed))
 
-        for pattern in EventParser.DATE_PATTERNS:
-            match = re.search(pattern, text)
-            if not match:
-                continue
-            groups = match.groups()
-            n = len(groups)
+        if not date_matches:
+            return None, None
 
-            # 带年份的日期范围：10 组 (年1 月1 日1 时1 分1 年2 月2 日2 时2 分2)
-            if n >= 10 and groups[5] is not None:
-                try:
-                    start = datetime(int(groups[0]), int(groups[1]), int(groups[2]),
-                                    int(groups[3]) if groups[3] else 0,
-                                    int(groups[4]) if groups[4] else 0)
-                    end = datetime(int(groups[5]), int(groups[6]), int(groups[7]),
-                                  int(groups[8]) if groups[8] else 23,
-                                  int(groups[9]) if groups[9] else 59)
-                    return start, end
-                except (ValueError, IndexError):
-                    pass
+        # 即日起至/今日到等相对起点：起点取今天 00:00，结束日期仍按正文解析。
+        relative_start = re.search(
+            r"(?:即日起|即日至|即日|今日起|今日至|今日|即刻起|即刻|现在起|当前起)"
+            r"[ \t]*(?:至|到|~|～|—|–|-)",
+            normalized,
+        )
+        if relative_start and relative_start.end() <= date_matches[0][0].start():
+            end = EventParser._end_of_day(date_matches[0][1], date_matches[0][0])
+            return now.replace(hour=0, minute=0, second=0, microsecond=0), end
 
-            # 起止时间格式（无年份）：8 组 (月1 日1 时1 分1 月2 日2 时2 分2)
-            if n >= 8 and groups[4] is not None:
-                try:
-                    start = datetime(now.year, int(groups[0]), int(groups[1]),
-                                    int(groups[2]) if groups[2] else 0,
-                                    int(groups[3]) if groups[3] else 0)
-                    end = datetime(now.year, int(groups[4]), int(groups[5]),
-                                  int(groups[6]) if groups[6] else 23,
-                                  int(groups[7]) if groups[7] else 59)
-                    return start, end
-                except (ValueError, IndexError):
-                    pass
-
-            # 即日~8月12日 (起始为今天)：5 组 (前缀 月 日 [时] [分])
-            if n >= 5 and groups[0] in ("即日", "即日起", "即日至", "今日", "今日起", "今日至", "即刻", "即刻起", "即刻至"):
-                try:
-                    end = datetime(now.year, int(groups[1]), int(groups[2]),
-                                  int(groups[3]) if groups[3] else 23,
-                                  int(groups[4]) if groups[4] else 59)
-                    return now.replace(hour=0, minute=0, second=0, microsecond=0), end
-                except (ValueError, IndexError):
-                    pass
-
-            # 即日起至2026年7月27日 (含年份结束日期)：6 组 (前缀 年 月 日 [时] [分])
-            if n >= 6 and groups[0] in ("即日", "即日起", "即日至", "今日", "今日起", "今日至", "即刻", "即刻起", "即刻至"):
-                try:
-                    end = datetime(int(groups[1]), int(groups[2]), int(groups[3]),
-                                  int(groups[4]) if groups[4] else 23,
-                                  int(groups[5]) if groups[5] else 59)
-                    return now.replace(hour=0, minute=0, second=0, microsecond=0), end
-                except (ValueError, IndexError):
-                    pass
-
-            # 日期格式（含年份）：5 组 (年 月 日 时 分)
-            if n >= 5 and groups[0] and len(str(groups[0])) == 4:
-                try:
-                    start = datetime(int(groups[0]), int(groups[1]), int(groups[2]),
-                                    int(groups[3]) if groups[3] else 0,
-                                    int(groups[4]) if groups[4] else 0)
-                    return start, None
-                except (ValueError, IndexError):
-                    pass
-
-            # 只有开始日期：2-4 组 (月 日 [时] [分])
+        # 同一天的“07:50～12:30”只有一个日期 token，补出同日结束时间。
+        first_match, first_start = date_matches[0]
+        same_day_end = EventParser.SAME_DAY_END_PATTERN.search(
+            normalized, first_match.end(), first_match.end() + 80
+        )
+        if same_day_end:
+            groups = same_day_end.groupdict()
             try:
-                month = int(groups[0])
-                day = int(groups[1])
-                hour = int(groups[2]) if n > 2 and groups[2] else 0
-                minute = int(groups[3]) if n > 3 and groups[3] else 0
-                start = datetime(now.year, month, day, hour, minute)
-                return start, None
-            except (ValueError, IndexError):
+                hour = int(groups["hour"])
+                minute = int(groups.get("minute_colon") or groups.get("minute_cn") or 0)
+                period = groups.get("period") or ""
+                if period in ("下午", "晚上", "傍晚") and hour < 12:
+                    hour += 12
+                elif period == "中午" and hour == 0:
+                    hour = 12
+                end = first_start.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if end < first_start:
+                    end += timedelta(days=1)
+                return first_start, end
+            except (TypeError, ValueError):
                 pass
 
-        return None, None
+        # 两个日期 token 之间带有范围连接词时，视为起止时间。支持：
+        # 2026 年 7 月 16 日 07:50 ～ 12:30
+        # 4月25日 - 5月5日23:59
+        # 4月28日开始，测试结束时间：5月1日12:00
+        for (start_match, start), (end_match, end) in zip(date_matches, date_matches[1:]):
+            between = normalized[start_match.end():end_match.start()]
+            if not EventParser._is_date_range(between):
+                continue
+            end = EventParser._resolve_end_year(start_match, end_match, start, end)
+            return start, EventParser._end_of_day(end, end_match)
+
+        # “活动开始日期，持续 7 天/预计维护 2 小时”没有第二个日期时，
+        # 用持续时间生成结束时间，供甘特图按真实时长绘制。
+        duration = EventParser.DURATION_PATTERN.search(normalized)
+        first_match, start = date_matches[0]
+        if duration and duration.start() >= max(0, first_match.start() - 120):
+            delta = EventParser._duration_delta(duration)
+            if delta is not None:
+                return start, start + delta
+
+        return start, None
+
+    @staticmethod
+    def _matches_any(patterns: tuple[str, ...], text: str) -> bool:
+        return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
+
+    @staticmethod
+    def _classification_text(text: str) -> str:
+        """保留动态正文，移除话题/链接/固定下载尾巴等分类噪声。"""
+        content = re.split(r"\n\s*[—=_\-]{4,}\s*\n", text, maxsplit=1)[0]
+        content = re.sub(r"https?://\S+", " ", content, flags=re.IGNORECASE)
+
+        def clean_tag(match: re.Match[str]) -> str:
+            tag = match.group(1).strip()
+            # 只去掉“鸣潮3.5版本”这类版本号标签；“限时活动/版本创作赛道”
+            # 等具有业务语义的话题仍保留。
+            if tag == "版本" or tag == "全新版本" or re.search(r"\d+(?:\.\d+){1,3}版本$", tag):
+                return " "
+            return tag
+
+        content = re.sub(r"#([^#\r\n]+)#", clean_tag, content)
+        return re.sub(r"\s+", " ", content).strip()
+
+    @staticmethod
+    def _datetime_from_match(match: re.Match[str], default_year: int) -> Optional[datetime]:
+        groups = match.groupdict()
+        try:
+            year = int(groups["year"]) if groups.get("year") else default_year
+            month = int(groups["month"])
+            day = int(groups["day"])
+            hour = int(groups["hour"]) if groups.get("hour") else 0
+            minute = int(groups.get("minute_colon") or groups.get("minute_cn") or 0)
+            period = groups.get("period") or ""
+            if period in ("下午", "晚上", "傍晚") and hour < 12:
+                hour += 12
+            elif period == "中午" and hour == 0:
+                hour = 12
+            return datetime(year, month, day, hour, minute)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _end_of_day(value: datetime, match: re.Match[str]) -> datetime:
+        if match.groupdict().get("hour"):
+            return value
+        return value.replace(hour=23, minute=59, second=59, microsecond=0)
+
+    @staticmethod
+    def _is_date_range(between: str) -> bool:
+        return bool(re.search(
+            r"(?:[~～至到—–\-]|持续(?:至)?|为期|截至|截止|结束|终止|有效期|起止|期间)",
+            between,
+        ))
+
+    @staticmethod
+    def _resolve_end_year(
+        start_match: re.Match[str],
+        end_match: re.Match[str],
+        start: datetime,
+        end: datetime,
+    ) -> datetime:
+        if end_match.groupdict().get("year"):
+            # 起点无年份但终点有年份时，跨年范围应落在终点年份之前。
+            if not start_match.groupdict().get("year") and end < start:
+                return end.replace(year=end.year - 1)
+            return end
+        if end < start:
+            return end.replace(year=end.year + 1)
+        return end
+
+    @staticmethod
+    def _duration_delta(match: re.Match[str]) -> Optional[timedelta]:
+        try:
+            value = float(match.group("value"))
+        except (TypeError, ValueError):
+            return None
+        unit = match.group("unit")
+        if unit in ("天", "日"):
+            return timedelta(days=value)
+        if unit in ("小时", "小時", "时"):
+            return timedelta(hours=value)
+        return timedelta(minutes=value)
 
     @staticmethod
     def _calc_confidence(event_type: str, text: str,
@@ -660,6 +815,8 @@ class BiliTracker:
                     "ai_summary": evt.ai_summary or old.get("ai_summary"),
                     "ai_start": evt.ai_start.isoformat() if evt.ai_start else old.get("ai_start"),
                     "ai_end": evt.ai_end.isoformat() if evt.ai_end else old.get("ai_end"),
+                    # 用户隐藏事件后，后续同步仍需保留隐藏状态。
+                    "calendar_hidden": bool(old.get("calendar_hidden", False)),
                 }
 
             cached_events[game_id]["dynamic_ids"] = list(existing_by_id.keys())
@@ -711,13 +868,30 @@ class BiliTracker:
                         ai_type=entry.get("ai_type"),
                         ai_subtype=entry.get("ai_subtype"),
                         ai_summary=entry.get("ai_summary"),
-                        ai_start=datetime.fromisoformat(entry["ai_start"]) if entry.get("ai_start") else None,
-                        ai_end=datetime.fromisoformat(entry["ai_end"]) if entry.get("ai_end") else None,
+                        ai_start=self._parse_ai_datetime(entry.get("ai_start")),
+                        ai_end=self._parse_ai_datetime(entry.get("ai_end"), end=True),
+                        calendar_hidden=bool(entry.get("calendar_hidden", False)),
                     )
                     events.append(event)
                 except (KeyError, ValueError):
                     continue
         return events
+
+    def set_calendar_hidden(self, dynamic_id: str, hidden: bool = True) -> bool:
+        """设置事件的日历软删除状态，保留原始缓存以便后续恢复或审计。"""
+        target_id = str(dynamic_id)
+        changed = False
+        hidden = bool(hidden)
+        for game_data in self.config.get("events", {}).values():
+            for entry in game_data.get("events", []):
+                if str(entry.get("dynamic_id", "")) != target_id:
+                    continue
+                if bool(entry.get("calendar_hidden", False)) != hidden:
+                    entry["calendar_hidden"] = hidden
+                    changed = True
+        if changed:
+            ConfigManager.save(self.config)
+        return changed
 
     def ai_enrich(self, game_id: str | None = None) -> int:
         """AI 精炼缓存事件（补日期/纠类型/加摘要）。
@@ -787,15 +961,9 @@ class BiliTracker:
             evt.ai_subtype = ai_data.get("subtype", "")
             evt.ai_summary = ai_data.get("summary", "")
             if ai_data.get("start"):
-                try:
-                    evt.ai_start = datetime.fromisoformat(ai_data["start"])
-                except (ValueError, TypeError):
-                    pass
+                evt.ai_start = self._parse_ai_datetime(ai_data.get("start"))
             if ai_data.get("end"):
-                try:
-                    evt.ai_end = datetime.fromisoformat(ai_data["end"])
-                except (ValueError, TypeError):
-                    pass
+                evt.ai_end = self._parse_ai_datetime(ai_data.get("end"), end=True)
             existing_ids.add(dyn_id)
             updated += 1
 
@@ -833,6 +1001,20 @@ class BiliTracker:
         )
 
     @staticmethod
+    def _parse_ai_datetime(value: object, end: bool = False) -> Optional[datetime]:
+        """解析 AI 的日期字段；AI 只返回日期时，结束日按全天包含处理。"""
+        if not value:
+            return None
+        try:
+            raw = str(value).strip()
+            parsed = datetime.fromisoformat(raw)
+            if end and len(raw) == 10:
+                return parsed.replace(hour=23, minute=59, second=59, microsecond=0)
+            return parsed
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
     def _has_ai_payload(data: dict) -> bool:
         return any(
             str(data.get(field, "") or "").strip()
@@ -842,6 +1024,8 @@ class BiliTracker:
     @staticmethod
     def is_notifiable_event(evt: GameUpdateEvent) -> bool:
         """判断事件是否属于可推送类型（用户关心的通知范围）"""
+        if getattr(evt, "calendar_hidden", False):
+            return False
         # 按 AI 子类型过滤
         if evt.ai_subtype in ("游戏内活动", "卡池开放", "皮肤售卖"):
             return True
@@ -860,6 +1044,8 @@ class BiliTracker:
         all_events = self.get_all_events()
         upcoming = []
         for evt in all_events:
+            if evt.calendar_hidden:
+                continue
             if evt.start_time and now <= evt.start_time <= cutoff:
                 upcoming.append(evt)
             elif evt.end_time and now <= evt.end_time <= cutoff:
@@ -871,6 +1057,8 @@ class BiliTracker:
         now = datetime.now()
         candidates = []
         for evt in self.get_all_events():
+            if evt.calendar_hidden:
+                continue
             if evt.event_type == "version" and evt.start_time and evt.start_time >= now:
                 candidates.append(evt)
         if not candidates:
@@ -888,6 +1076,8 @@ class BiliTracker:
         all_events = self.get_all_events()
         today_events = []
         for evt in all_events:
+            if evt.calendar_hidden:
+                continue
             if evt.start_time and evt.start_time.date() == today:
                 today_events.append(evt)
             elif evt.end_time and evt.end_time.date() == today:
@@ -1091,6 +1281,7 @@ class CalendarWindow:
         self._header_canvas.bind("<MouseWheel>", lambda e: self._gantt_canvas.xview_scroll(-1 * (e.delta // 120), "units"))
 
         self._gantt_canvas.bind("<Button-1>", self._on_gantt_click)
+        self._gantt_canvas.bind("<Button-3>", self._on_gantt_context_menu)
         self._gantt_canvas.bind("<Motion>", self._on_gantt_hover)
 
         # 详情区（htmlframe 内嵌渲染）
@@ -1133,7 +1324,10 @@ class CalendarWindow:
 
     def _build_gantt_data(self) -> tuple[list[dict], dict[str, dict], datetime, datetime, int]:
         """返回 (blocks, game_rows, start_date, end_date, total_days)"""
-        events = self.tracker.get_all_events()
+        events = [
+            event for event in self.tracker.get_all_events()
+            if not getattr(event, "calendar_hidden", False)
+        ]
         selected = self._game_filter.get()
 
         # 游戏筛选
@@ -1347,10 +1541,11 @@ class CalendarWindow:
                     fill=b_color, outline=self._darken(b_color), width=1, tags=("block",))
                 self._block_map[rid] = block["event"]
                 if bw > 30:
-                    self._gantt_canvas.create_text(
+                    text_id = self._gantt_canvas.create_text(
                         bx + 4, by + bh // 2,
                         text=block["label"], fill="#fff", anchor="w",
                         font=("Microsoft YaHei UI", 8), tags=("block",))
+                    self._block_map[text_id] = block["event"]
 
             # 今天红线（跨 header + 内容区）
             if win_start <= today <= win_end:
@@ -1458,6 +1653,41 @@ class CalendarWindow:
                 self._detail_text.insert("end", evt.source_url, "link")
                 self._detail_text.configure(state="disabled")
                 return
+
+    def _on_gantt_context_menu(self, event: tk.Event) -> str:
+        """右键色块 → 提供日历软删除操作。"""
+        cx = self._gantt_canvas.canvasx(event.x)
+        cy = self._gantt_canvas.canvasy(event.y)
+        items = self._gantt_canvas.find_overlapping(cx - 1, cy - 1, cx + 1, cy + 1)
+        for item_id in items:
+            evt = self._block_map.get(item_id)
+            if not evt:
+                continue
+            menu = tk.Menu(self.win, tearoff=0)
+            menu.add_command(
+                label="从日历隐藏（保留缓存）",
+                command=lambda selected=evt: self._hide_calendar_event(selected),
+            )
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+            return "break"
+        return "break"
+
+    def _hide_calendar_event(self, event: GameUpdateEvent) -> None:
+        """保留事件缓存，仅从旧版甘特图和通知范围中隐藏。"""
+        from tkinter import messagebox
+
+        if not messagebox.askyesno(
+            "从日历隐藏事件",
+            f"确定要隐藏“{event.title[:80]}”吗？\n\n事件原文仍会保留，但之后不再显示或推送。",
+            parent=self.win,
+        ):
+            return
+        if self.tracker.set_calendar_hidden(event.dynamic_id, True):
+            self._refresh_gantt()
+            self._status_label.configure(text="事件已隐藏，缓存仍保留")
 
     @staticmethod
     def _on_link_click(event: tk.Event) -> None:

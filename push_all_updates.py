@@ -43,7 +43,10 @@ async def main():
         all_events = tracker.get_all_events()
         
         # 筛选该游戏的 events
-        game_events = [e for e in all_events if e.game_id == game_id]
+        game_events = [
+            e for e in all_events
+            if e.game_id == game_id and not getattr(e, "calendar_hidden", False)
+        ]
         # 按时间排序，取最近的 version 事件
         version_events = [e for e in game_events if e.event_type in ("version", "maintenance") and e.start_time]
         version_events.sort(key=lambda e: e.start_time)

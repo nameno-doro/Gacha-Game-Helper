@@ -19,7 +19,11 @@ class RepositoryCandidate:
 
     @property
     def label(self) -> str:
-        suffix = f" - {self.description}" if self.description else ""
+        """格式化的仓库标签，描述截断至 60 字符避免 UI 溢出。"""
+        desc = self.description or ""
+        if len(desc) > 60:
+            desc = desc[:60] + "…"
+        suffix = f" - {desc}" if desc else ""
         return f"{self.repository}  ★ {self.stars:,}{suffix}"
 
 
@@ -55,6 +59,7 @@ class OnlineImportService:
                 candidate.repository,
                 list(defaults.get("release_asset_keywords", [])),
                 write_log,
+                download_mirror_templates=self.release_mirror_templates(),
             )
             if repo_path is None:
                 write_log(message)
@@ -137,6 +142,12 @@ class OnlineImportService:
             if url.startswith("https://") and url not in urls:
                 urls.append(url)
         return urls
+
+    def release_mirror_templates(self) -> list[str]:
+        """Return configured templates for GitHub release asset downloads."""
+        network = self.config.load_all().get("network", {})
+        templates = network.get("github_download_mirrors", []) if isinstance(network, dict) else []
+        return [template for template in templates if isinstance(template, str)]
 
     @staticmethod
     def _unique_game_id(proposed: str, games: list[dict]) -> str:

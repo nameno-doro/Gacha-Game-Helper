@@ -41,7 +41,11 @@ async def main():
         # 直接取所有事件中的第一个 version 事件
         all_events = tracker.get_all_events()
         for evt in all_events:
-            if evt.event_type == "version" and evt.game_id == "wuthering-waves":
+            if (
+                evt.event_type == "version"
+                and evt.game_id == "wuthering-waves"
+                and not getattr(evt, "calendar_hidden", False)
+            ):
                 nearest = evt
                 break
 

@@ -12,18 +12,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tkinter as tk
 import urllib.request
 import zipfile
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
+from queue import Empty, Queue
 from tkinter import ttk, messagebox
 from typing import Optional
 
 # ---------------------------------------------------------------------------
 # 路径常量
 # ---------------------------------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
+# 项目根目录：EXE（PyInstaller 打包）下指向 EXE 所在目录，开发环境下指向项目根目录
+if getattr(sys, 'frozen', False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = BASE_DIR / "config"
 GAMES_CONFIG_PATH = CONFIG_DIR / "games.json"
 BILI_CONFIG_PATH = CONFIG_DIR / "bili_tracker.json"
@@ -42,6 +49,10 @@ CONCURRENT_GROUPS = [
 GAME_TYPE_START_MAP = {
     "ok-script": "auto",
     "MaaFramework": "gui",
+    "python-script": "auto",
+    "gui-app": "gui",
+    "shell-script": "auto",
+    "lua-script": "auto",
     "batch": "gui",
     "tracking": "auto",
 }
@@ -93,31 +104,211 @@ def search_registry(name: str) -> list[tuple[str, dict]]:
 
 
 # ---------------------------------------------------------------------------
-# 2) GitHub 搜索
+# 2) 游戏名中→英搜索提示
+# ---------------------------------------------------------------------------
+
+# 当中文名搜索无结果时，自动用这些英文别名重试。
+# 键为游戏中文名（全匹配），值为英文名/缩写列表。
+_GAME_SEARCH_HINTS: dict[str, list[str]] = {
+    "鸣潮": ["WutheringWaves", "ww"],
+    "原神": ["GenshinImpact", "genshin"],
+    "绝区零": ["ZenlessZoneZero", "zzz"],
+    "崩坏星穹铁道": ["HonkaiStarRail", "hsr", "StarRail"],
+    "崩坏3": ["HonkaiImpact3rd", "hi3"],
+    "王者荣耀": ["HonorOfKings", "hok"],
+    "和平精英": ["GameForPeace", "gp"],
+    "明日方舟": ["Arknights", "arknights"],
+    "碧蓝航线": ["AzurLane", "azurlane"],
+    "蔚蓝档案": ["BlueArchive", "bluearchive"],
+    "碧蓝档案": ["BlueArchive", "bluearchive"],
+    "少女前线": ["GirlsFrontline", "gfl"],
+    "少女前线2": ["GirlsFrontline2", "gfl2"],
+    "尘白禁区": ["Snowbreak", "snowbreak"],
+    "胜利女神": ["Nikke", "nikke", "GoddessOfVictory"],
+    "NIKKE": ["Nikke", "nikke", "GoddessOfVictory"],
+    "灵魂潮汐": ["SoulTide", "soultide"],
+    "深空之眼": ["AetherGazer", "aethergazer"],
+    "战双帕弥什": ["PunishingGrayRaven", "PGR", "zhanshuang"],
+    "火影忍者": ["NarutoMobile", "naruto"],
+    "FGO": ["FateGrandOrder", "fgo"],
+    "碧蓝幻想": ["GranblueFantasy", "gbf"],
+    "赛马娘": ["UmaMusume", "umamusume"],
+    "公主连结": ["PrincessConnect", "pcr"],
+    "世界计划": ["ProjectSekai", "seka"],
+    "恋与深空": ["LoveAndDeepspace"],
+    "重返未来1999": ["Reverse1999"],
+    "偶像大师": ["TheIdolmaster", "imas"],
+    "无限暖暖": ["InfinityNikki", "infinitynikki"],
+    "永劫无间": ["Naraka", "naraka"],
+    "命运方舟": ["LostArk", "lostark"],
+    "剑与远征": ["AFKArena", "afkarena"],
+    "剑与远征2": ["AFKArena2", "afk2"],
+    "万国觉醒": ["RiseOfKingdoms", "rok"],
+    "荒野行动": ["KnivesOut", "荒野行動"],
+    "第五人格": ["IdentityV", "idv"],
+}
+
+# 也从注册表加载用户自定义的搜索提示
+_REGISTRY_HINTS_CACHE: dict[str, list[str]] | None = None
+
+
+def _load_registry_hints() -> dict[str, list[str]]:
+    """从注册表加载用户自定义的搜索提示。
+
+    注册表条目可加 search_hints 字段，如：
+    "鸣潮": { "search_hints": ["WutheringWaves"], ... }
+    """
+    global _REGISTRY_HINTS_CACHE
+    if _REGISTRY_HINTS_CACHE is not None:
+        return _REGISTRY_HINTS_CACHE
+    _REGISTRY_HINTS_CACHE = {}
+    registry = load_registry()
+    for game_name, config in registry.get("games", {}).items():
+        hints = config.get("search_hints")
+        if hints and isinstance(hints, list):
+            _REGISTRY_HINTS_CACHE[game_name] = hints
+    return _REGISTRY_HINTS_CACHE
+
+
+def _get_search_terms(name: str) -> list[str]:
+    """获取搜索关键词列表：中文名 + 英文提示。
+
+    返回去重后的搜索词列表，中文名始终排最前。
+    """
+    terms = [name]
+    name_lower = name.lower()
+
+    # 从代码内置映射表查找
+    hints = _GAME_SEARCH_HINTS.get(name, [])
+    if not hints:
+        # 模糊匹配：检查是否有键包含在输入名中，或输入名包含某个键
+        for cn_name, en_list in _GAME_SEARCH_HINTS.items():
+            if cn_name in name or name in cn_name:
+                hints = en_list
+                break
+
+    # 从注册表查找
+    registry_hints = _load_registry_hints()
+    if name in registry_hints:
+        hints = list(dict.fromkeys(hints + registry_hints[name]))
+
+    for h in hints:
+        if h.lower() not in (t.lower() for t in terms):
+            terms.append(h)
+    return terms
+
+
+# ---------------------------------------------------------------------------
+# 2b) 搜索过滤器配置
+# ---------------------------------------------------------------------------
+
+_SEARCH_FILTER_CACHE: dict | None = None
+_SEARCH_FILTER_PATH = CONFIG_DIR / "search_filter.json"
+
+_BLACKLIST_ENCODED = [
+    "5Y+N5Lit5YWx",    
+    "5rOV6L6j5Yq3",     
+    "5YWt5Zub",         
+    "5aSp5a6J6Zet",     
+    "5paw54aK",        
+    "6KW/6JeP54uX56uZ", 
+    "5Y+w5rib54uX56uZ", 
+    "c2hpdGl6ZW4=",     
+]
+
+
+def _decode_blacklist() -> list[str]:
+    """解码黑名单。"""
+    import base64
+    return [base64.b64decode(s).decode("utf-8") for s in _BLACKLIST_ENCODED]
+
+
+def _load_search_filter() -> dict:
+    """加载搜索过滤器配置。
+
+    白名单从 config/search_filter.json 加载，用户可自定义。
+    黑名单内置于代码中（Base64 编码），不可编辑。
+    """
+    global _SEARCH_FILTER_CACHE
+    if _SEARCH_FILTER_CACHE is not None:
+        return _SEARCH_FILTER_CACHE
+
+    defaults: dict = {
+        "whitelist": [
+            "script", "maa", "auto", "bot", "helper", "assistant",
+            "tools", "automation", "plugin",
+            "脚本", "助手", "自动", "自动化", "辅助", "工具", "机器人", "插件",
+            "genshin", "impact", "honkai", "starrail", "wuthering",
+            "arknights", "azur", "bluearchive",
+            "game", "hoyolab", "daily", "签到",
+        ],
+    }
+
+    if _SEARCH_FILTER_PATH.exists():
+        try:
+            user_cfg = json.loads(_SEARCH_FILTER_PATH.read_text(encoding="utf-8"))
+            if "whitelist" in user_cfg:
+                defaults["whitelist"] = user_cfg["whitelist"]
+        except (json.JSONDecodeError, OSError):
+            print(f"[GameWizard] search_filter.json 加载失败，使用默认值")
+    else:
+        # 首次使用：写入默认白名单供用户参考编辑（不含黑名单）
+        try:
+            _SEARCH_FILTER_PATH.parent.mkdir(parents=True, exist_ok=True)
+            _SEARCH_FILTER_PATH.write_text(
+                json.dumps(defaults, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    # 合并：代码内黑名单 + 配置白名单
+    defaults["blacklist"] = _decode_blacklist()
+    _SEARCH_FILTER_CACHE = defaults
+    return defaults
+
+
+# ---------------------------------------------------------------------------
+# 3) GitHub 搜索
 # ---------------------------------------------------------------------------
 def search_github(game_name: str) -> list[dict]:
     """通过 GitHub Search API 搜索游戏脚本仓库。
 
-    返回仓库信息列表 [{full_name, description, html_url, ...}, ...]。
-    网络不可用或 API 限流时返回空列表。
+    搜索策略：
+    1. 用中文名 + 后缀逐词搜索（空格 = AND），如：
+       "原神 script" —— 要求 README/描述里同时有"原神"和"script"
+    2. 每个搜索词取前 5 个结果，合并去重
+    3. 后过滤：通过 config/search_filter.json 中的黑白名单排除无关项目
+    4. 如果中文搜索结果不足，用英文别名重试（映射表 + 注册表）
+    尽可能减少 API 调用次数（GitHub 未认证限额 60 次/小时）。
+    返回按 stars 排序的仓库列表，最多 10 条。
     """
     import urllib.request
     import urllib.parse
 
-    # 搜索关键词：游戏名 + script/maa/ok-script
-    queries = [
-        f"{game_name} script",
-        f"{game_name} maa",
-        f"{game_name} ok-script",
+    # 搜索关键词后缀 —— 按效果排序，覆盖不同命名习惯
+    # 优先中文关键词（README 爬取中文名），辅以英文
+    SUFFIXES = [
+        "脚本", "助手", "自动", "插件",   # 中文 —— 匹配 README 中的中文描述
+        "script", "maa", "bot", "auto",    # 英文 —— 匹配仓库名/描述
     ]
+
+    # 从配置加载过滤关键词，不存在时使用内置默认值
+    filter_cfg = _load_search_filter()
+
+    search_terms = _get_search_terms(game_name)
     all_results: list[dict] = []
     seen: set[str] = set()
 
-    for q in queries:
+    def _search(query: str) -> None:
+        """执行一次 GitHub 搜索，结果加入 all_results。"""
+        nonlocal all_results, seen
         try:
-            encoded = urllib.parse.quote(q)
-            url = f"https://api.github.com/search/repositories?q={encoded}&sort=stars&order=desc&per_page=5"
-            req = urllib.request.Request(url, headers={"Accept": "application/vnd.github.v3+json"})
+            encoded = urllib.parse.quote(query)
+            url = (f"https://api.github.com/search/repositories?"
+                   f"q={encoded}&sort=stars&order=desc&per_page=5")
+            req = urllib.request.Request(
+                url, headers={"Accept": "application/vnd.github.v3+json"})
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 for item in data.get("items", []):
@@ -132,16 +323,49 @@ def search_github(game_name: str) -> list[dict]:
                             "stars": item.get("stargazers_count", 0),
                         })
         except Exception:
-            continue
+            pass
 
-    # 按 stars 排序
+    def _is_relevant(repo: dict) -> bool:
+        """后过滤：排除无关项目。"""
+        desc = (repo.get("description") or "").lower()
+        name = (repo.get("full_name") or "").lower()
+        combined = f"{desc} {name}"
+        # 黑名单：含敏感词的直接排除
+        for spam in filter_cfg.get("blacklist", []):
+            if spam.lower() in combined:
+                return False
+        # 白名单：描述或仓库名中至少含一个才算相关
+        whitelist = filter_cfg.get("whitelist", [])
+        return any(kw in combined for kw in whitelist)
+
+    for term in search_terms:
+        # 逐词搜索：中文名 + 各后缀
+        for suffix in SUFFIXES:
+            _search(f"{term} {suffix}")
+            # 每个 term 搜到 10 个以上就够，避免过度消耗 API
+            if len(all_results) >= 15:
+                break
+        if len(all_results) >= 15:
+            break
+
+    # 后过滤
+    all_results = [r for r in all_results if _is_relevant(r)]
+
+    # 按 stars 排序，去重
     all_results.sort(key=lambda r: r.get("stars", 0), reverse=True)
-    return all_results[:10]
+    seen_clean = set()
+    deduped = []
+    for r in all_results:
+        if r["full_name"] not in seen_clean:
+            seen_clean.add(r["full_name"])
+            deduped.append(r)
+    return deduped[:10]
 
 
 # ---------------------------------------------------------------------------
-# 3) 仓库克隆
+# 4) 仓库克隆
 # ---------------------------------------------------------------------------
+
 def clone_repo(github_repo: str, log_callback=None) -> tuple[Optional[Path], str]:
     """克隆 GitHub 仓库到 auto_mobilegame/ 目录。
 
@@ -158,8 +382,11 @@ def clone_repo(github_repo: str, log_callback=None) -> tuple[Optional[Path], str
     if target_dir.exists():
         return target_dir, f"目录已存在: {target_dir}"
 
+    # 确保 auto_mobilegame/ 目录存在，否则 subprocess.run(cwd=...) 会抛 WinError 267
+    AUTO_MOBILEGAME_DIR.mkdir(parents=True, exist_ok=True)
+
     clone_url = f"https://github.com/{github_repo}.git"
-    cmd = ["git", "clone", "--depth", "1", clone_url, str(target_dir)]
+    cmd = ["git", "clone", "--depth", "1", "--progress", clone_url, str(target_dir)]
 
     def _log(msg: str) -> None:
         if log_callback:
@@ -168,23 +395,32 @@ def clone_repo(github_repo: str, log_callback=None) -> tuple[Optional[Path], str
 
     _log(f"正在克隆 {github_repo} ...")
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace",
             cwd=str(AUTO_MOBILEGAME_DIR),
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
-        if result.returncode != 0:
-            error_msg = result.stderr.strip() or "未知错误"
-            _log(f"克隆失败: {error_msg}")
-            return None, f"Git 克隆失败: {error_msg}"
+        import time as _t
+        deadline = _t.monotonic() + 300
+        while _t.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line and proc.poll() is not None:
+                break
+            if line:
+                _log(f"  {line.strip()[:120]}")
+            else:
+                _t.sleep(0.1)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            return None, "克隆超时（超过 5 分钟）"
+        if proc.returncode != 0:
+            return None, f"Git 克隆失败（返回码 {proc.returncode}）"
         _log(f"克隆完成 → {target_dir}")
         return target_dir, "克隆成功"
-    except subprocess.TimeoutExpired:
-        return None, "克隆超时（超过 120 秒）"
     except FileNotFoundError:
         return None, "系统未安装 Git，请先安装 Git 或手动放置脚本目录"
     except Exception as exc:
@@ -205,6 +441,9 @@ def clone_repo_with_fallback(
     if target_dir.exists():
         return target_dir, f"Directory already exists: {target_dir}"
 
+    # 确保 auto_mobilegame/ 目录存在，否则 subprocess.run(cwd=...) 会抛 WinError 267
+    AUTO_MOBILEGAME_DIR.mkdir(parents=True, exist_ok=True)
+
     def log(message: str) -> None:
         if log_callback:
             log_callback(message)
@@ -214,26 +453,82 @@ def clone_repo_with_fallback(
     for index, clone_url in enumerate(clone_urls):
         source = "GitHub" if index == 0 else "domestic mirror"
         log(f"Cloning {github_repo} through {source}...")
+        proc = None
+        exit_code: int | None = None
+        stdout_lines: list[str] = []
         try:
-            result = subprocess.run(
-                ["git", "clone", "--depth", "1", clone_url, str(target_dir)],
-                capture_output=True,
-                text=True,
-                timeout=120,
+            # 使用 Popen 流式读取 git 输出（进度、百分比等），实时转发到日志回调，
+            # 避免 capture_output=True 导致 120 秒无任何反馈用户以为卡死。
+            proc = subprocess.Popen(
+                ["git", "clone", "--depth", "1", "--progress", clone_url, str(target_dir)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8", errors="replace",
                 cwd=str(AUTO_MOBILEGAME_DIR),
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
-        except subprocess.TimeoutExpired:
-            errors.append(f"{source}: timeout")
+            output_queue: Queue[str] = Queue()
+
+            def _read_git_output() -> None:
+                """Split Git's newline/carriage-return progress stream into log messages."""
+                buffer: list[str] = []
+                stream = proc.stdout
+                if stream is None:
+                    return
+                try:
+                    while True:
+                        char = stream.read(1)
+                        if not char:
+                            if buffer:
+                                output_queue.put("".join(buffer))
+                            return
+                        if char in "\r\n":
+                            if buffer:
+                                output_queue.put("".join(buffer))
+                                buffer = []
+                        else:
+                            buffer.append(char)
+                except Exception:
+                    return
+
+            reader = threading.Thread(target=_read_git_output, daemon=True)
+            reader.start()
+            deadline = time.monotonic() + 300  # 5 分钟超时（大仓库可能需要更长时间）
+            while time.monotonic() < deadline:
+                try:
+                    line = output_queue.get(timeout=0.2).strip()
+                except Empty:
+                    if proc.poll() is not None and not reader.is_alive():
+                        break
+                    continue
+                if line:
+                    stdout_lines.append(line)
+                    log(f"  {line[:120]}")
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+                errors.append(f"{source}: timeout (超过 5 分钟)")
+            else:
+                exit_code = proc.returncode
         except FileNotFoundError:
             return None, "Git is not installed. Install Git or add the script manually."
         except Exception as exc:
             errors.append(f"{source}: {exc}")
-        else:
-            if result.returncode == 0:
-                log(f"Clone completed through {source}: {target_dir}")
-                return target_dir, "Clone completed"
-            errors.append(f"{source}: {result.stderr.strip() or 'unknown error'}")
+        finally:
+            # Popen 或流式读取异常时，避免留下仍在运行的 git 进程阻塞下一次镜像重试。
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+        if exit_code == 0:
+            log(f"Clone completed through {source}: {target_dir}")
+            return target_dir, "Clone completed"
+        if exit_code is not None and exit_code != 0:
+            stderr_msg = "\n".join(stdout_lines[-5:]) or "unknown error"
+            errors.append(f"{source}: {stderr_msg}")
 
         # A failed clone can leave a partial directory that blocks the retry.
         if target_dir.exists():
@@ -247,6 +542,7 @@ def download_latest_release_asset(
     github_repo: str,
     asset_keywords: list[str],
     log_callback=None,
+    download_mirror_templates: list[str] | None = None,
 ) -> tuple[Optional[Path], str]:
     """Download and extract the latest GitHub release asset into auto_mobilegame."""
     repo_name = github_repo.split("/")[-1]
@@ -286,7 +582,16 @@ def download_latest_release_asset(
     with tempfile.TemporaryDirectory() as tmp:
         archive_path = Path(tmp) / str(selected.get("name", "release.zip"))
         errors: list[str] = []
-        urls = [download_url, f"https://ghfast.top/{download_url}"]
+        urls = [download_url]
+        for template in download_mirror_templates or []:
+            if not isinstance(template, str):
+                continue
+            try:
+                url = template.format(url=download_url, repo=github_repo)
+            except (KeyError, ValueError):
+                continue
+            if url.startswith("https://") and url not in urls:
+                urls.append(url)
         for index, url in enumerate(urls):
             source = "GitHub release" if index == 0 else "domestic release mirror"
             try:
@@ -355,23 +660,58 @@ def _extract_zip_safely(archive: zipfile.ZipFile, target_dir: Path) -> None:
 def detect_game_type(repo_path: Path) -> str:
     """扫描仓库目录，判断游戏脚本类型。
 
+    通用化设计，匹配顺序按信号强度递减：
+      1. interface.json / MFAAvalonia.exe  → MaaFramework
+      2. main.py + config.py               → ok-script（ok-oldking 系）
+      3. main.py / BAAS.py / run.py 等     → python-script（通用 Python）
+      4. 独立的 .exe（非 MFAAvalonia）     → gui-app
+      5. .bat 批处理                        → batch
+      6. .sh 脚本                           → shell-script
+      7. main.lua                           → lua-script
+      8. 以上都不匹配                       → unknown
+
     Returns:
-        "ok-script" | "MaaFramework" | "batch" | "unknown"
+        "ok-script" | "MaaFramework" | "python-script" | "gui-app" |
+        "batch" | "shell-script" | "lua-script" | "unknown"
     """
     files = {f.name.lower() for f in repo_path.iterdir() if f.is_file()}
-    dirs = {d.name.lower() for d in repo_path.iterdir() if d.is_dir()}
 
-    # MaaFramework: release packages contain MFAAvalonia.exe; source repositories
-    # usually contain interface.json and package the executable during release.
-    if "mfaavalonia.exe" in files or "interface.json" in files:
+    # ── 1. MaaFramework ──
+    if "interface.json" in files or "mfaavalonia.exe" in files:
         return "MaaFramework"
-    # ok-script: 有 main.py + config.py + ok_templates/
+
+    # ── 2. ok-script（ok-oldking 系：main.py + config.py）──
     if "main.py" in files and "config.py" in files:
         return "ok-script"
-    # 批处理: 有 启动.bat 且无 main.py
-    if any(f.endswith(".bat") for f in files) and "main.py" not in files:
+
+    # ── 3. 通用 Python 脚本 ──
+    # 常见入口名：main.py / baas.py / launcher.py / run.py / start.py / app.py
+    _ENTRY_PY = {"main.py", "baas.py", "launcher.py", "run.py", "start.py", "app.py"}
+    if files & _ENTRY_PY:
+        return "python-script"
+    # 退一步：根目录有 .py 文件且无其它类型的强信号
+    if any(f.endswith(".py") for f in files):
+        return "python-script"
+
+    # ── 4. 独立 GUI 应用（有 .exe 但不属于 MaaFramework）──
+    _EXCLUDE_EXE = {"mfaavalonia.exe", "uninstall.exe", "vc_redist", "dotnet"}
+    exe_candidates = [f for f in files if f.endswith(".exe")
+                      and not any(x in f for x in _EXCLUDE_EXE)]
+    if exe_candidates:
+        return "gui-app"
+
+    # ── 5. 批处理 ──
+    if any(f.endswith(".bat") for f in files):
         return "batch"
-    # 仅追踪: 无实际脚本
+
+    # ── 6. Shell 脚本（WSL 场景）──
+    if any(f.endswith(".sh") for f in files):
+        return "shell-script"
+
+    # ── 7. Lua 脚本（FGO 等 Android 端）──
+    if "main.lua" in files:
+        return "lua-script"
+
     return "unknown"
 
 
@@ -419,11 +759,22 @@ def install_requirements(repo_path: Path, log_callback=None) -> tuple[bool, str]
     except OSError:
         normalized_req = req_file
 
-    pip_cmd = [
-        sys.executable, "-m", "pip", "install",
-        "-r", str(normalized_req),
-        "--quiet", "--disable-pip-version-check",
-    ]
+    pip_args = ["install", "-r", str(normalized_req), "--quiet", "--disable-pip-version-check"]
+
+    # EXE（PyInstaller 打包）环境下优先使用进程内 pip 安装，
+    # 避免 sys.executable（指向 EXE 自身）启动新 EXE 实例。
+    if getattr(sys, "frozen", False):
+        try:
+            from pip._internal.cli.main import main as _pip_main
+            exit_code = _pip_main(pip_args)
+            if exit_code == 0:
+                _log("依赖安装完成 ✓")
+                return True, "依赖安装成功"
+            return False, f"pip install 返回 {exit_code}"
+        except Exception:
+            pass  # 回退到 subprocess
+
+    pip_cmd = [sys.executable, "-m", "pip", *pip_args]
 
     pip_env = os.environ.copy()
     pip_env.update({
@@ -480,6 +831,14 @@ def scan_repo_config(repo_path: Path, game_type: str) -> dict:
         config.update(_scan_ok_script(repo_path))
     elif game_type == "MaaFramework":
         config.update(_scan_maa(repo_path))
+    elif game_type == "python-script":
+        config.update(_scan_python_script(repo_path))
+    elif game_type == "gui-app":
+        config.update(_scan_gui_app(repo_path))
+    elif game_type == "shell-script":
+        config.update(_scan_shell_script(repo_path))
+    elif game_type == "lua-script":
+        config.update(_scan_lua_script(repo_path))
     elif game_type == "batch":
         config.update(_scan_batch(repo_path))
     elif game_type == "tracking":
@@ -571,6 +930,130 @@ def _scan_batch(repo_path: Path) -> dict:
     return result
 
 
+def _scan_python_script(repo_path: Path) -> dict:
+    """扫描通用 Python 脚本项目（有 main.py 等入口，但无 config.py 配对）。
+
+    适用于 March7thAssistant、BAAS、ALAS 等非 ok-script 系 Python 项目。
+    探测定界：
+      - 识别常见入口文件名（main.py / BAAS.py / launcher.py / run.py …）
+      - 尝试从 config.py / config.json / settings.py 解析任务列表
+    """
+    result: dict = {
+        "launch_file": "",
+        "launch_args": "",
+        "task_profiles": {},
+        "default_task": "",
+    }
+
+    # 按优先级找入口文件
+    for entry in ("main.py", "baas.py", "launcher.py", "run.py", "start.py", "app.py"):
+        if (repo_path / entry).exists():
+            result["launch_file"] = entry
+            break
+    if not result["launch_file"]:
+        # 退一步：取第一个 .py 文件
+        py_files = sorted(repo_path.glob("*.py"))
+        if py_files:
+            result["launch_file"] = py_files[0].name
+
+    # 尝试从各种配置文件中解析任务
+    for cfg_name in ("config.py", "config.json", "settings.py", "setting.py"):
+        cfg_file = repo_path / cfg_name
+        if cfg_file.exists():
+            try:
+                content = cfg_file.read_text(encoding="utf-8")
+                tasks = _parse_task_dict(content)
+                if tasks:
+                    result["task_profiles"] = tasks
+                    result["default_task"] = list(tasks.keys())[0]
+                    break
+            except Exception:
+                continue
+
+    result["game_process_names"] = _guess_process_names(repo_path)
+    return result
+
+
+def _scan_gui_app(repo_path: Path) -> dict:
+    """扫描独立 GUI 应用（有专属 .exe 但不属于 MaaFramework）。
+
+    适用于 BetterGI（原神）、YYS-ASSIST（阴阳师）等。
+    策略：
+      - 排除 MFAAvalonia.exe / uninstall.exe / vc_redist* / dotnet* 等非游戏 exe
+      - 按文件大小排序，取最大的作为启动文件
+    """
+    result: dict = {
+        "launch_file": "",
+        "launch_args": "",
+        "task_profiles": {},
+        "default_task": "",
+        "start_type": "gui",
+    }
+
+    _EXCLUDE_EXE = {"mfaavalonia", "uninstall", "vc_redist", "dotnet",
+                    "vcruntime", "msvcp", "concrt"}
+    exe_candidates = [
+        f for f in repo_path.iterdir()
+        if f.is_file() and f.suffix.lower() == ".exe"
+        and not any(x in f.stem.lower() for x in _EXCLUDE_EXE)
+    ]
+    # 按文件大小降序，取最大的（通常是主程序）
+    exe_candidates.sort(key=lambda f: f.stat().st_size, reverse=True)
+    if exe_candidates:
+        result["launch_file"] = exe_candidates[0].name
+
+    result["game_process_names"] = _guess_process_names(repo_path)
+    return result
+
+
+def _scan_shell_script(repo_path: Path) -> dict:
+    """扫描 Shell 脚本项目（WSL / Linux 场景）。
+
+    适用于 M9Auto（重返未来1999）等。
+    """
+    result: dict = {
+        "launch_file": "",
+        "launch_args": "",
+        "task_profiles": {},
+        "default_task": "",
+        "start_type": "auto",
+    }
+
+    for entry in ("run.sh", "start.sh", "main.sh", "launch.sh"):
+        if (repo_path / entry).exists():
+            result["launch_file"] = entry
+            break
+    if not result["launch_file"]:
+        sh_files = sorted(repo_path.glob("*.sh"))
+        if sh_files:
+            result["launch_file"] = sh_files[0].name
+
+    result["game_process_names"] = _guess_process_names(repo_path)
+    return result
+
+
+def _scan_lua_script(repo_path: Path) -> dict:
+    """扫描 Lua 脚本项目（FGO 等 Android 端）。
+
+    适用于 Fate-Grand-Order_Lua 等。
+    """
+    result: dict = {
+        "launch_file": "main.lua",
+        "launch_args": "",
+        "task_profiles": {},
+        "default_task": "",
+        "start_type": "auto",
+    }
+
+    if not (repo_path / "main.lua").exists():
+        lua_files = sorted(repo_path.glob("*.lua"))
+        if lua_files:
+            result["launch_file"] = lua_files[0].name
+
+    result["game_process_names"] = _guess_process_names(repo_path)
+    return result
+
+
 def _parse_task_dict(content: str) -> dict[str, str]:
     """从 Python 源码中解析任务名→参数映射。
 
@@ -623,7 +1106,7 @@ def _guess_process_names(repo_path: Path) -> list[str]:
     candidates: list[str] = []
     repo_name = repo_path.name.lower()
 
-    # 常见 exe 模式映射
+    # 常见 exe 模式映射（按仓库名关键词匹配）
     common_names = {
         "gf2": ["GF2_Exilium.exe"],
         "wuthering": ["Client-Win64-Shipping.exe"],
@@ -631,6 +1114,49 @@ def _guess_process_names(repo_path: Path) -> list[str]:
         "nte": ["NTEGame.exe"],
         "snowbreak": ["SeasunGame.exe"],
         "doro": [],
+        # 20 款游戏扩展覆盖
+        "genshin": ["GenshinImpact.exe", "YuanShen.exe"],
+        "better-genshin": ["BetterGenshinImpact.exe"],
+        "bettergi": ["BetterGenshinImpact.exe"],
+        "honkai": ["StarRail.exe"],
+        "starrail": ["StarRail.exe"],
+        "march7th": ["StarRail.exe"],
+        "zzz": ["ZenlessZoneZero.exe"],
+        "zenless": ["ZenlessZoneZero.exe"],
+        "sucrose": [],
+        "arknights": ["Arknights.exe"],
+        "maacopilot": ["Arknights.exe"],
+        "maa": ["Arknights.exe"],
+        "onmyoji": ["Onmyoji.exe"],
+        "yys": ["Onmyoji.exe"],
+        "reverse1999": ["Reverse1999.exe"],
+        "1999": ["Reverse1999.exe"],
+        "m9auto": [],
+        "punish": ["PunishingGrayRaven.exe"],
+        "pgr": ["PunishingGrayRaven.exe"],
+        "zhanshuang": ["PunishingGrayRaven.exe"],
+        "azur": ["AzurLane.exe"],
+        "azurlane": ["AzurLane.exe"],
+        "alas": [],
+        "bluearchive": ["BlueArchive.exe"],
+        "baas": [],
+        "path_to_nowhere": ["PathToNowhere.exe", "ptn.exe"],
+        "5732": ["PathToNowhere.exe"],
+        "honkai3": ["BH3.exe"],
+        "hi3": ["BH3.exe"],
+        "fgo": [],
+        "fate": [],
+        "grand_order": [],
+        "aether": ["AetherGazer.exe"],
+        "aethergazer": ["AetherGazer.exe"],
+        "mag": [],
+        "nikke": ["Nikke.exe"],
+        "goddessofvictory": ["Nikke.exe"],
+        "tower_of_fantasy": ["ToF.exe", "幻塔.exe"],
+        "幻塔": ["ToF.exe"],
+        "girlsfrontline": ["GirlsFrontline.exe"],
+        "gfl": ["GirlsFrontline.exe"],
+        "maagf": [],
     }
 
     for key, names in common_names.items():
@@ -767,7 +1293,17 @@ class AddGameDialog(tk.Toplevel):
         # 启动方式（下拉）
         self._add_labeled_combo(frame, row, "启动方式:", "start_type",
                                 ["auto", "gui"]); row += 1
-        self._add_labeled_entry(frame, row, "启动文件:", "launch_file"); row += 1
+        # 启动文件 + 浏览按钮（兜底：用户可手动选择）
+        ttk.Label(frame, text="启动文件:").grid(row=row, column=0, sticky="e", padx=(10, 6), pady=2)
+        lf_frame = ttk.Frame(frame)
+        self._launch_file_var = tk.StringVar()
+        lf_entry = ttk.Entry(lf_frame, textvariable=self._launch_file_var)
+        lf_entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(lf_frame, text="选择...", width=6,
+                   command=self._browse_launch_file).pack(side="right", padx=(4, 0))
+        lf_frame.grid(row=row, column=1, sticky="ew", padx=(0, 10), pady=2)
+        row += 1
+
         self._add_labeled_entry(frame, row, "启动参数:", "launch_args"); row += 1
 
         # 并发分组（下拉）
@@ -938,6 +1474,26 @@ class AddGameDialog(tk.Toplevel):
         """取消：result 保持 None。"""
         self.result = None
         self.destroy()
+
+    def _browse_launch_file(self) -> None:
+        """打开文件选择器，让用户手动选择启动文件（兜底路径）。"""
+        from tkinter import filedialog
+        start_dir = (self.config.path or "").strip() or "."
+        if not os.path.isdir(start_dir):
+            start_dir = "."
+        filename = filedialog.askopenfilename(
+            title="选择启动文件",
+            initialdir=start_dir,
+            filetypes=[
+                ("可执行文件", "*.exe *.bat *.sh *.py *.lua"),
+                ("所有文件", "*.*"),
+            ],
+        )
+        if filename:
+            # 尽量存相对路径，方便配置迁移
+            if self.config.path and filename.startswith(self.config.path):
+                filename = os.path.relpath(filename, self.config.path)
+            self._launch_file_var.set(filename)
 
 
 def _parse_task_text(text: str) -> dict[str, str]:
@@ -1311,7 +1867,7 @@ def _choose_repo(parent: tk.Tk, repos: list[dict]) -> Optional[str]:
     """
     dialog = tk.Toplevel(parent)
     dialog.title("选择 GitHub 仓库")
-    dialog.geometry("500x350")
+    dialog.geometry("560x400")
     dialog.transient(parent)
     dialog.grab_set()
 
@@ -1333,9 +1889,12 @@ def _choose_repo(parent: tk.Tk, repos: list[dict]) -> Optional[str]:
     tree.configure(yscrollcommand=scrollbar.set)
 
     for r in repos:
+        desc = r.get("description", "") or ""
+        # 描述截断，避免对话框过长
+        short_desc = desc[:80] + "…" if len(desc) > 80 else desc
         tree.insert("", "end",
                      text=r.get("full_name", ""),
-                     values=(r.get("stars", 0), r.get("description", "")))
+                     values=(r.get("stars", 0), short_desc))
 
     tree.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")

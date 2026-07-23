@@ -64,6 +64,7 @@ collect_all = [
     "qfluentwidgets",
     "bilibili_api",
     "pystray",
+    "pip",
 ]
 
 # 需要包含的额外数据文件
@@ -71,7 +72,6 @@ datas = [
     (str(PROJECT_DIR / "README.md"), "."),
     (str(PROJECT_DIR / "使用说明.md"), "."),
     (str(PROJECT_DIR / "requirements.txt"), "."),
-    (str(PROJECT_DIR / "docs"), "docs"),
 ]
 
 # 构建命令
@@ -98,7 +98,7 @@ for mod in hidden_imports:
 # 排除不必要的包，减少体积
 excludes = [
     "matplotlib", "scipy", "pandas", "notebook", "jupyter",
-    "setuptools", "pip", "hypothesis", "sphinx", "docutils",
+    "setuptools", "hypothesis", "sphinx", "docutils",
     "tkinter.test", "unittest",
 ]
 for mod in excludes:
@@ -158,12 +158,32 @@ for item in ["README.md", "使用说明.md", "requirements.txt"]:
         shutil.copy2(src, dst)
         print(f"[build] 已复制 {item} 到根目录")
 
-# 复制 docs/
-docs_src = PROJECT_DIR / "docs"
-docs_dst = DIST_DIR / "docs"
-if docs_src.exists():
-    shutil.copytree(docs_src, docs_dst, dirs_exist_ok=True)
-    print(f"[build] 已复制 docs/ 到根目录")
+# ── 配置目录安全提醒 ─────────────────────────────
+# 分发副本时不应包含开发机器的 config/（含本地路径、跟踪状态等用户数据）
+# 也不应包含 auto_mobilegame/（团队维护的脚本可单独分发）
+_config_in_dist = DIST_DIR / "config"
+_scripts_in_dist = DIST_DIR / "auto_mobilegame"
+if _config_in_dist.exists():
+    bili_path = _config_in_dist / "bili_tracker.json"
+    bili_size = bili_path.stat().st_size if bili_path.exists() else 0
+    bili_uids = 0
+    if bili_path.exists():
+        try:
+            import json
+            bili_data = json.loads(bili_path.read_text(encoding="utf-8"))
+            bili_uids = len(bili_data.get("games", {}))
+        except Exception:
+            pass
+    print(f"[build] ⚠️ 检测到 config/ 目录！分发前请确认已清理敏感数据：")
+    print(f"   - API key / webhook 存储在 Windows 凭据管理器，不在 config 文件中")
+    print(f"   - games.json 含本地文件路径，新人使用时会自动生成")
+    print(f"   - bili_tracker.json ({bili_size/1024:.0f}KB) 含 {bili_uids} 个 B 站 UID、")
+    print(f"     事件缓存和 AI 分析状态；新人从头开始时会自动重新抓取")
+    print(f"   - state.json 含 B 站推送历史，建议删除让新人从头开始")
+    print(f"   - 如需清空，请手动删除 config/ 目录后运行 build_exe.py")
+if _scripts_in_dist.exists():
+    print(f"[build] ⚠️ 检测到 auto_mobilegame/ 目录！")
+    print(f"   - 分发副本不含此目录时，用户可通过\"在线获取脚本\"下载")
 
 # 写一个给朋友看的说明
 readme_note = """\

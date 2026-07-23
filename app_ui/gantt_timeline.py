@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+import re
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QBrush, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QGridLayout,
     QLabel,
+    QMenu,
     QVBoxLayout,
     QWidget,
 )
@@ -36,11 +38,26 @@ SUBTYPE_COLORS = {
 
 
 class _TimelineView(QGraphicsView):
-    def __init__(self, scene: QGraphicsScene, on_click: Callable[[object], None], parent=None) -> None:
+    def __init__(
+        self,
+        scene: QGraphicsScene,
+        on_click: Callable[[object], None],
+        parent=None,
+        on_context_menu: Callable[[object, QPoint], None] | None = None,
+    ) -> None:
         super().__init__(scene, parent)
         self._on_click = on_click
+        self._on_context_menu = on_context_menu
 
     def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            if self._on_context_menu:
+                self._on_context_menu(
+                    self.itemAt(event.position().toPoint()),
+                    event.globalPosition().toPoint(),
+                )
+            event.accept()
+            return
         self._on_click(self.itemAt(event.position().toPoint()))
         super().mousePressEvent(event)
 
@@ -57,9 +74,15 @@ class GanttTimeline(QWidget):
     CARD_SHADOW_OFFSET = 2
     CARD_GAP = 3
 
-    def __init__(self, on_event_selected: Callable[[object], None], parent=None) -> None:
+    def __init__(
+        self,
+        on_event_selected: Callable[[object], None],
+        parent=None,
+        on_event_hidden: Callable[[object], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self._on_event_selected = on_event_selected
+        self._on_event_hidden = on_event_hidden
         self._events: list[object] = []
         self._game_names: dict[str, str] = {}
         self._start = self._default_start()
@@ -76,7 +99,12 @@ class GanttTimeline(QWidget):
         self._header_view = self._new_view(self._header_scene)
         self._side_view = self._new_view(self._side_scene)
         self._side_view.setFixedWidth(self.LABEL_WIDTH)
-        self._main_view = _TimelineView(self._main_scene, self._select_item, self)
+        self._main_view = _TimelineView(
+            self._main_scene,
+            self._select_item,
+            self,
+            self._show_context_menu,
+        )
         self._configure_main_view()
 
         grid = QGridLayout(self)
@@ -170,7 +198,8 @@ class GanttTimeline(QWidget):
         end = getattr(event, "ai_end", None) or getattr(event, "end_time", None)
         if end:
             return start, max(start, end)
-        event_type = getattr(event, "event_type", "activity")
+        ai_type_aliases = {"版本更新": "version", "维护": "maintenance", "活动": "activity"}
+        event_type = ai_type_aliases.get(getattr(event, "ai_type", None), getattr(event, "event_type", "activity"))
         fallback = timedelta(hours=12) if event_type == "maintenance" else timedelta(days=7 if event_type == "activity" else 1)
         return start, start + fallback
 
@@ -194,23 +223,28 @@ class GanttTimeline(QWidget):
             str(getattr(event, field, "") or "")
             for field in ("title", "raw_text")
         ).lower()
+        # 顺序很重要：时装抽取应归到“皮肤售卖”，而不是被“抽取”
+        # 误归到卡池；版本尾巴中的“活动”也不能盖过正文子类型。
         rules = (
-            ("卡池开放", ("卡池", "抽取", "招募", "唤取", "寻访", "召唤")),
-            ("皮肤售卖", ("皮肤", "时装", "服装", "外观")),
-            ("角色展示", ("角色展示", "角色介绍", "立绘", "共鸣者介绍")),
-            ("版本前瞻", ("前瞻", "特别节目", "版本直播", "pv")),
-            ("赛事竞技", ("赛事", "比赛", "竞技", "联赛")),
-            ("线下活动", ("线下", "漫展", "展会", "见面会")),
-            ("周边售卖", ("周边", "明信片", "手办", "周边店")),
-            ("福利签到", ("签到", "登录奖励", "每日奖励")),
-            ("维护", ("维护", "停机", "停服", "更新维护")),
-            ("线上活动", ("转发", "抽奖", "评论区活动", "线上活动")),
-            ("游戏内活动", ("活动", "副本", "boss", "挑战", "玩法", "限时")),
+            ("皮肤售卖", (r"皮肤", r"时装", r"装扮", r"服装", r"外观", r"售卖", r"上架", r"发售", r"购买方式")),
+            ("卡池开放", (r"卡池", r"抽取", r"招募", r"唤取", r"寻访", r"召唤", r"构建", r"调度")),
+            ("角色展示", (r"角色展示", r"角色介绍", r"立绘", r"共鸣者介绍", r"过场动画", r"剧情动画", r"战斗演示", r"角色PV", r"\bCG\b")),
+            ("版本前瞻", (r"前瞻", r"特别节目", r"版本直播", r"版本预告", r"预告PV", r"版本介绍PV", r"\bPV\b")),
+            ("赛事竞技", (r"赛事", r"比赛", r"竞技", r"联赛")),
+            ("线下活动", (r"线下", r"漫展", r"展会", r"见面会", r"演唱会", r"音乐会", r"现场", r"出行指南")),
+            ("周边售卖", (r"周边", r"明信片", r"手办", r"周边店", r"旗舰店", r"模型", r"发货")),
+            ("福利签到", (r"签到", r"登录奖励", r"每日奖励", r"每日签到")),
+            ("维护", (r"维护", r"停机", r"停服", r"热修复", r"闪断更新")),
+            ("线上活动", (r"转发", r"抽奖", r"评论区活动", r"线上活动", r"直播", r"创作征集", r"投稿", r"预约活动")),
+            ("游戏内活动", (r"游戏内活动", r"活动", r"副本", r"\bboss\b", r"挑战", r"玩法", r"关卡", r"限时", r"测试")),
+            ("其他", (r"壁纸", r"表情包", r"资格查询", r"预下载", r"下载指引")),
         )
-        for subtype, keywords in rules:
-            if any(keyword.lower() in text for keyword in keywords):
+        for subtype, patterns in rules:
+            if any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns):
                 return subtype
-        return None
+        # AI 的“其他”是合法子分类；没有命中具体规则时也保持颜色和筛选
+        # 稳定，不再返回灰色未分类。
+        return "其他"
 
     def _render(self) -> None:
         self._apply_theme()
@@ -342,6 +376,8 @@ class GanttTimeline(QWidget):
             text.setPos(x + 5, y + 4)
             text.setZValue(2)
             text.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            # 文本位于色块上方，右键命中文本时也要能找到对应事件。
+            self._blocks[text] = event
 
     @staticmethod
     def _duration_seconds(start: datetime, end: datetime) -> float:
@@ -385,3 +421,14 @@ class GanttTimeline(QWidget):
         event = self._blocks.get(item)
         if event is not None:
             self._on_event_selected(event)
+
+    def _show_context_menu(self, item: object, global_pos: QPoint) -> None:
+        """在事件色块上提供软删除入口，其他区域不弹菜单。"""
+        event = self._blocks.get(item)
+        if event is None or self._on_event_hidden is None:
+            return
+        menu = QMenu(self)
+        action = menu.addAction("从日历隐藏（保留缓存）")
+        action.setToolTip("不再显示在甘特图，也不参与信息推送")
+        if menu.exec(global_pos) is action:
+            self._on_event_hidden(event)

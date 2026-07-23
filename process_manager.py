@@ -325,8 +325,43 @@ def _play_launch_macro(macro_path: Path) -> tuple[bool, str]:
         player.stop("启动宏超时")
         return False, "启动宏播放超时"
     if player.error:
+        # 宏播放报错时检查：如果前台窗口已不再是宏的目标窗口（即 WeGame），
+        # 说明宏成功触发了游戏启动（游戏窗口抢占了前台），视作成功。
+        # 常见场景：launch 宏点击 WeGame 的"启动游戏"按钮后 NIKKE 窗口
+        # 出现并成为前台，宏后续动作因目标窗口变更而失败，但启动已生效。
+        current = guard.foreground()
+        target_matched, _ = guard.matches(current, macro.meta.target)
+        if current is not None and not target_matched:
+            return True, "启动宏播放完成（前台已切换至游戏窗口）"
         return False, player.error
     return True, "启动宏播放完成"
+
+
+def launch_game(game) -> tuple[bool, str]:
+    """执行游戏的前置启动命令和启动宏（如有配置）。
+
+    专为纯宏游戏（无脚本）设计：调度器在播放计划宏前调用此函数，
+    先拉起游戏/平台，再播放启动宏完成登录/选服等操作进入主界面。
+    对已有脚本的游戏无影响（脚本任务走 launch_script 自带启动逻辑）。
+    返回 (是否成功, 消息)。
+    """
+    # Step 1: pre_launch —— 启动游戏启动器/模拟器
+    pre = getattr(game, "pre_launch", None)
+    if pre:
+        import subprocess as _sp
+        _sp.Popen(pre, shell=True, creationflags=_sp.CREATE_NO_WINDOW)
+        import time as _t
+        _t.sleep(15)
+
+    # Step 2: launch_macro —— 从启动器界面进入游戏主界面的操作序列
+    lmacro = getattr(game, "launch_macro", "").strip()
+    if not lmacro:
+        return True, "无需启动宏" if not pre else f"前置启动命令已执行: {pre}"
+    base_dir = Path(__file__).resolve().parent
+    macro_path = base_dir / lmacro
+    if not macro_path.exists():
+        return False, f"启动宏文件不存在: {lmacro}"
+    return _play_launch_macro(macro_path)
 
 
 def resolve_launch_args(game, task_name: Optional[str] = None) -> list[str]:

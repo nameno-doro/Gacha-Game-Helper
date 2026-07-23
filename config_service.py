@@ -32,6 +32,12 @@ DEFAULT_NETWORK = {
     "github_clone_mirrors": [
         "https://ghfast.top/https://github.com/{repo}.git",
     ],
+    # Templates must include {url}, the selected GitHub release asset URL.
+    "github_download_mirrors": [
+        "https://ghproxy.net/{url}",
+        "https://mirror.ghproxy.com/{url}",
+        "https://ghfast.top/{url}",
+    ],
 }
 
 
@@ -170,6 +176,14 @@ class ConfigService:
             for template in templates
         ):
             issues.append(ValidationIssue("error", "GitHub 镜像模板格式无效", "network.github_clone_mirrors"))
+        download_templates = network.get("github_download_mirrors", []) if isinstance(network, dict) else None
+        if not isinstance(download_templates, list) or not all(
+            isinstance(template, str)
+            and template.startswith("https://")
+            and "{url}" in template
+            for template in download_templates
+        ):
+            issues.append(ValidationIssue("error", "GitHub 下载镜像模板格式无效", "network.github_download_mirrors"))
         return HealthReport(issues)
 
     def health_check(self) -> HealthReport:
