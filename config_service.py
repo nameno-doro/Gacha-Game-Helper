@@ -18,11 +18,25 @@ DEFAULT_SCHEDULER = {
     "gpu_threshold": 90,
     "load_check_interval_sec": 3,
     "timeout_minutes": 10,
+    "proxy_start_command": "",
+    "proxy_stop_command": "",
     "schedule_time": "",
     "auto_start_all_checked": False,
+    "retry_failed_on_next_auto_start": False,
+    "shutdown_after_schedule": False,
+    "mechrevo_power_mode_enabled": False,
+    "calendar_exclude_scheduling": True,
+    "calendar_auto_code_scan": True,
+    "calendar_auto_guide_search": True,
     "notify_script_log": True,
+    "debug_capture_on_failure": True,
     "notify_calendar": True,
+    # Domestic notification provider IDs.  The default preserves the legacy
+    # enterprise-WeChat-only behavior for existing installations.
+    "notification_channels": ["wecom"],
     "ai_enabled": False,
+    "ai_provider": "deepseek",
+    "ai_base_url": "https://api.deepseek.com/v1",
     "ai_model": "deepseek-chat",
 }
 
@@ -38,6 +52,39 @@ DEFAULT_NETWORK = {
         "https://mirror.ghproxy.com/{url}",
         "https://ghfast.top/{url}",
     ],
+}
+
+
+DEFAULT_BILI_CODES = {
+    "schema_version": 1,
+    "global": {
+        "enabled": True,
+        "request_concurrency": 1,
+        "request_interval_ms": 2000,
+        "comment_page_limit": 2,
+        "comment_post_limit": 12,
+        "search_page_limit": 1,
+        "lookback_days": 14,
+        "retention_days": 14,
+        "scan_interval_hours": 6,
+    },
+    "games": {},
+}
+
+
+DEFAULT_BILI_GUIDES = {
+    "schema_version": 1,
+    "global": {
+        "enabled": True,
+        "comment_page_limit": 2,
+        "comment_post_limit": 12,
+        "max_image_results": 4,
+        "search_page_limit": 3,
+        "video_frame_fallback": True,
+        "cache_max_mb": 512,
+        "cache_ttl_days": 30,
+    },
+    "games": {},
 }
 
 
@@ -71,6 +118,8 @@ class ConfigService:
             "macros": self.config_dir / "macros.json",
             "bili": self.config_dir / "bili_tracker.json",
             "network": self.config_dir / "network.json",
+            "bili_codes": self.config_dir / "bili_codes.json",
+            "bili_guides": self.config_dir / "bili_guides.json",
         }
 
     def defaults(self) -> dict[str, Any]:
@@ -82,11 +131,14 @@ class ConfigService:
                 "bili_tracker": {},
                 "close_behavior": "tray",
                 "boot_start": False,
+                "theme_mode": "dark",
                 "calendar_last_sync": "",
             },
             "macros": {"schema_version": 1, "macros": []},
             "bili": {"games": {}, "events": {}, "cache": {}},
             "network": dict(DEFAULT_NETWORK),
+            "bili_codes": json.loads(json.dumps(DEFAULT_BILI_CODES)),
+            "bili_guides": json.loads(json.dumps(DEFAULT_BILI_GUIDES)),
         }
 
     def load_all(self) -> dict[str, Any]:
@@ -105,6 +157,12 @@ class ConfigService:
                 self._quarantine_invalid(path)
         self._migrate_legacy_secrets(result)
         self._migrate_macro_sequences(result)
+        # Proxy GUI macros were an experimental, non-generic path. Keep old
+        # config files loadable while removing those fields from the schema.
+        for game in result.get("games", []):
+            if isinstance(game, dict):
+                game.pop("proxy_start_macro", None)
+                game.pop("proxy_stop_macro", None)
         return result
 
     def load_games(self) -> list[dict[str, Any]]:
@@ -123,7 +181,14 @@ class ConfigService:
         if name not in config:
             return HealthReport([ValidationIssue("error", "未知配置分区", name)])
         config[name] = value
-        return self.save_all(config)
+        report = self.validate(config)
+        if not report.is_healthy:
+            return report
+        # Section saves are intentionally isolated.  The discovery modules
+        # have independent enable/disable and migration lifecycles; saving a
+        # code setting must not rewrite guide settings (or vice versa).
+        self._atomic_json_write(self.paths[name], value)
+        return report
 
     def validate(self, config: dict[str, Any]) -> HealthReport:
         issues: list[ValidationIssue] = []
@@ -146,6 +211,41 @@ class ConfigService:
                 ids.add(game_id)
             if game.get("tracking_only") is not True and not str(game.get("path", "")).strip():
                 issues.append(ValidationIssue("warning", "未设置游戏路径", path + ".path"))
+        for index, game in enumerate(games):
+            if not isinstance(game, dict):
+                continue
+            retries = game.get("launch_macro_retries", 2)
+            try:
+                retries_value = int(retries)
+            except (TypeError, ValueError):
+                retries_value = -1
+            if retries_value < 0 or retries_value > 5:
+                issues.append(ValidationIssue(
+                    "error", "启动宏重试次数必须是 0-5 次",
+                    f"games[{index}].launch_macro_retries",
+                ))
+            retry_delay = game.get("launch_macro_retry_delay_sec", 3.0)
+            try:
+                retry_delay_value = float(retry_delay)
+            except (TypeError, ValueError):
+                retry_delay_value = -1
+            if retry_delay_value < 0 or retry_delay_value > 60:
+                issues.append(ValidationIssue(
+                    "error", "启动宏重试间隔必须是 0-60 秒",
+                    f"games[{index}].launch_macro_retry_delay_sec",
+                ))
+            game_timeout = game.get("timeout_minutes")
+            if game_timeout in (None, ""):
+                continue
+            try:
+                game_timeout_value = int(game_timeout)
+            except (TypeError, ValueError):
+                game_timeout_value = 0
+            if game_timeout_value < 0 or game_timeout_value > 1440:
+                issues.append(ValidationIssue(
+                    "error", "娓告垙涓撳睘瓒呮椂蹇呴』鏄?0-1440 鍒嗛挓",
+                    f"games[{index}].timeout_minutes",
+                ))
         scheduler = config.get("scheduler", {})
         if not isinstance(scheduler, dict):
             issues.append(ValidationIssue("error", "scheduler 必须是对象", "scheduler"))
@@ -164,6 +264,18 @@ class ConfigService:
                     pass
             if schedule_time and not valid_time:
                 issues.append(ValidationIssue("error", "定时启动时间必须是 HH:MM", "scheduler.schedule_time"))
+            channels = scheduler.get("notification_channels", ["wecom"])
+            if not isinstance(channels, list) or not all(
+                isinstance(channel, str) and channel in {
+                    "wecom", "dingtalk", "feishu", "wxpusher", "serverchan", "qmsg", "email"
+                }
+                for channel in channels
+            ):
+                issues.append(ValidationIssue("error", "通知渠道必须是国内渠道 ID 数组", "scheduler.notification_channels"))
+            if not isinstance(scheduler.get("ai_provider", "deepseek"), str):
+                issues.append(ValidationIssue("error", "AI 供应商必须是字符串", "scheduler.ai_provider"))
+            if not isinstance(scheduler.get("ai_base_url", ""), str):
+                issues.append(ValidationIssue("error", "AI Base URL 必须是字符串", "scheduler.ai_base_url"))
         macros = config.get("macros", {})
         if not isinstance(macros, dict) or not isinstance(macros.get("macros", []), list):
             issues.append(ValidationIssue("error", "宏索引格式无效", "macros"))
@@ -184,7 +296,70 @@ class ConfigService:
             for template in download_templates
         ):
             issues.append(ValidationIssue("error", "GitHub 下载镜像模板格式无效", "network.github_download_mirrors"))
+        self._validate_discovery_config(config.get("bili_codes"), "bili_codes", issues, include_uid=True)
+        self._validate_discovery_config(config.get("bili_guides"), "bili_guides", issues, include_uid=False)
         return HealthReport(issues)
+
+    @staticmethod
+    def _validate_discovery_config(
+        value: Any,
+        section: str,
+        issues: list[ValidationIssue],
+        *,
+        include_uid: bool,
+    ) -> None:
+        """Validate the two discovery sections without coupling their state.
+
+        Discovery results live under ``data/``; these sections only contain
+        user-editable configuration.  Keeping validation here makes malformed
+        settings fail closed while preserving the existing config service
+        backup/atomic-write behavior.
+        """
+        if not isinstance(value, dict):
+            issues.append(ValidationIssue("error", f"{section} 必须是对象", section))
+            return
+        try:
+            schema_version = int(value.get("schema_version", 1))
+        except (TypeError, ValueError):
+            schema_version = 0
+        if schema_version != 1:
+            issues.append(ValidationIssue("error", f"{section}.schema_version 无效", f"{section}.schema_version"))
+        global_config = value.get("global", {})
+        if not isinstance(global_config, dict):
+            issues.append(ValidationIssue("error", f"{section}.global 必须是对象", f"{section}.global"))
+            global_config = {}
+        positive_fields = {
+            "comment_page_limit": (1, 20),
+            "comment_post_limit": (0, 50),
+            "search_page_limit": (1, 3),
+        }
+        if section == "bili_codes":
+            positive_fields.update({"request_concurrency": (1, 1), "request_interval_ms": (2000, 60000), "lookback_days": (1, 365), "retention_days": (1, 365), "scan_interval_hours": (1, 168)})
+        else:
+            positive_fields.update({"max_image_results": (1, 50), "cache_max_mb": (16, 10240), "cache_ttl_days": (1, 3650)})
+        for key, (minimum, maximum) in positive_fields.items():
+            if key not in global_config:
+                continue
+            try:
+                numeric = int(global_config[key])
+            except (TypeError, ValueError):
+                numeric = minimum - 1
+            if not minimum <= numeric <= maximum:
+                issues.append(ValidationIssue("error", f"{section}.global.{key} 超出范围", f"{section}.global.{key}"))
+        games = value.get("games", {})
+        if not isinstance(games, dict):
+            issues.append(ValidationIssue("error", f"{section}.games 必须是对象", f"{section}.games"))
+            return
+        for game_id, game in games.items():
+            if not isinstance(game, dict):
+                issues.append(ValidationIssue("error", "游戏发现配置必须是对象", f"{section}.games.{game_id}"))
+                continue
+            if include_uid and game.get("official_uid") not in (None, ""):
+                try:
+                    if int(game["official_uid"]) < 1:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    issues.append(ValidationIssue("error", "official_uid 必须是正整数", f"{section}.games.{game_id}.official_uid"))
 
     def health_check(self) -> HealthReport:
         config = self.load_all()

@@ -5,6 +5,7 @@
 依赖: git (系统命令), pip (Python 包管理器)
 """
 import json
+import hashlib
 import os
 import re
 import shlex
@@ -23,6 +24,8 @@ from queue import Empty, Queue
 from tkinter import ttk, messagebox
 from typing import Optional
 
+import script_adapters
+
 # ---------------------------------------------------------------------------
 # 路径常量
 # ---------------------------------------------------------------------------
@@ -35,6 +38,7 @@ CONFIG_DIR = BASE_DIR / "config"
 GAMES_CONFIG_PATH = CONFIG_DIR / "games.json"
 BILI_CONFIG_PATH = CONFIG_DIR / "bili_tracker.json"
 REGISTRY_PATH = CONFIG_DIR / "game_registry.json"
+DEFAULT_REGISTRY_PATH = BASE_DIR / "default_game_registry.json"
 AUTO_MOBILEGAME_DIR = BASE_DIR / "auto_mobilegame"
 
 # 并发分组选项（与 launcher.py 保持同步）
@@ -63,12 +67,33 @@ GAME_TYPE_START_MAP = {
 # ---------------------------------------------------------------------------
 def load_registry() -> dict:
     """加载游戏注册表，文件不存在则返回空字典。"""
-    if not REGISTRY_PATH.exists():
+    registry_path = REGISTRY_PATH if REGISTRY_PATH.exists() else DEFAULT_REGISTRY_PATH
+    if not registry_path.exists():
         return {"games": {}}
     try:
-        return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+        loaded = json.loads(registry_path.read_text(encoding="utf-8"))
+        if registry_path != DEFAULT_REGISTRY_PATH and DEFAULT_REGISTRY_PATH.exists():
+            try:
+                shipped = json.loads(DEFAULT_REGISTRY_PATH.read_text(encoding="utf-8"))
+                merged = {**shipped, **loaded}
+                merged["games"] = {
+                    **(shipped.get("games", {}) if isinstance(shipped, dict) else {}),
+                    **(loaded.get("games", {}) if isinstance(loaded, dict) else {}),
+                }
+                return merged
+            except (json.JSONDecodeError, IOError) as default_exc:
+                print(f"[GameWizard] 默认注册表加载失败: {default_exc}")
+        return loaded
     except (json.JSONDecodeError, IOError) as exc:
         print(f"[GameWizard] 注册表加载失败: {exc}")
+        # A partially edited user registry must not hide the shipped rules.
+        # Fall back to the validated default registry so online import still
+        # gets Release/adapter metadata instead of silently using heuristics.
+        if registry_path != DEFAULT_REGISTRY_PATH and DEFAULT_REGISTRY_PATH.exists():
+            try:
+                return json.loads(DEFAULT_REGISTRY_PATH.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, IOError) as default_exc:
+                print(f"[GameWizard] 默认注册表加载失败: {default_exc}")
         return {"games": {}}
 
 
@@ -538,17 +563,80 @@ def clone_repo_with_fallback(
     return None, "Git clone failed: " + "; ".join(errors)
 
 
+def _select_release_asset(release: dict, asset_keywords: list[str], release_extensions: list[str] | None = None) -> dict | None:
+    """Choose a Windows release asset instead of the first matching filename."""
+    keywords = [str(item).casefold() for item in asset_keywords if str(item).strip()]
+    extensions = {
+        str(item).casefold() if str(item).startswith(".") else f".{str(item).casefold()}"
+        for item in (release_extensions or [".zip", ".7z"])
+        if str(item).strip()
+    }
+    assets = [item for item in release.get("assets", []) if isinstance(item, dict)]
+    ranked: list[tuple[int, int, dict]] = []
+    platform_named = any(
+        any(token in str(item.get("name", "")).casefold() for token in ("win", "windows", "linux", "macos", "darwin", "android"))
+        for item in assets
+    )
+    for item in assets:
+        name = str(item.get("name", ""))
+        lower = name.casefold()
+        if not any(lower.endswith(extension) for extension in extensions):
+            continue
+        if any(token in lower for token in ("source code", "-source", "_source", "debug")):
+            continue
+        if platform_named and not ("win" in lower or "windows" in lower):
+            continue
+        if any(token in lower for token in ("linux", "macos", "darwin", "android")):
+            continue
+        if keywords and not all(keyword in lower for keyword in keywords):
+            continue
+        score = 0
+        if "win" in lower or "windows" in lower:
+            score += 50
+        if "x86_64" in lower or "amd64" in lower or "win-x64" in lower:
+            score += 30
+        if "arm64" in lower or "aarch64" in lower:
+            score -= 40
+        if "full" in lower or "runtime" in lower:
+            score += 10
+        if lower.endswith(".7z"):
+            score += 2
+        ranked.append((score, -len(name), item))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return ranked[0][2]
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def download_latest_release_asset(
     github_repo: str,
     asset_keywords: list[str],
     log_callback=None,
     download_mirror_templates: list[str] | None = None,
+    release_extensions: list[str] | None = None,
+    replace_source_checkout: bool = True,
 ) -> tuple[Optional[Path], str]:
-    """Download and extract the latest GitHub release asset into auto_mobilegame."""
+    """Download and extract a release asset into ``auto_mobilegame``.
+
+    Release packages are preferred for projects whose source tree needs a
+    different Python runtime.  ``replace_source_checkout`` also makes retrying
+    an import useful: an old failed ``git clone`` is replaced by the runnable
+    release package, while an already extracted release is reused.
+    """
     repo_name = github_repo.split("/")[-1]
     target_dir = AUTO_MOBILEGAME_DIR / repo_name
     if target_dir.exists():
-        return target_dir, f"Directory already exists: {target_dir}"
+        is_known_release = (target_dir / ".codex-release.json").exists()
+        if is_known_release or not replace_source_checkout:
+            return target_dir, f"Directory already exists: {target_dir}"
 
     def log(message: str) -> None:
         if log_callback:
@@ -564,13 +652,7 @@ def download_latest_release_asset(
     except Exception as exc:
         return None, f"GitHub release query failed: {exc}"
 
-    keywords = [item.lower() for item in asset_keywords if item]
-    selected: dict | None = None
-    for asset in release.get("assets", []):
-        name = str(asset.get("name", "")).lower()
-        if name.endswith(".zip") and all(keyword in name for keyword in keywords):
-            selected = asset
-            break
+    selected = _select_release_asset(release, asset_keywords, release_extensions)
     if selected is None:
         return None, "No matching release asset found."
 
@@ -581,6 +663,7 @@ def download_latest_release_asset(
     AUTO_MOBILEGAME_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         archive_path = Path(tmp) / str(selected.get("name", "release.zip"))
+        part_path = archive_path.with_name(archive_path.name + ".part")
         errors: list[str] = []
         urls = [download_url]
         for template in download_mirror_templates or []:
@@ -601,7 +684,7 @@ def download_latest_release_asset(
                     total = int(resp.headers.get("Content-Length") or 0)
                     downloaded = 0
                     last_percent = -1
-                    with archive_path.open("wb") as handle:
+                    with part_path.open("wb") as handle:
                         while True:
                             chunk = resp.read(1024 * 256)
                             if not chunk:
@@ -616,6 +699,14 @@ def download_latest_release_asset(
                             elif downloaded // (1024 * 1024) > last_percent:
                                 last_percent = downloaded // (1024 * 1024)
                                 log(f"Downloaded {downloaded // 1024} KB...")
+                digest_value = str(selected.get("digest", ""))
+                if digest_value.startswith("sha256:"):
+                    expected = digest_value.split(":", 1)[1].casefold()
+                    actual = _sha256_file(part_path)
+                    if actual.casefold() != expected:
+                        raise ValueError(f"SHA-256 校验失败，期望 {expected[:16]}…，实际 {actual[:16]}…")
+                    log("Release SHA-256 校验通过。")
+                part_path.replace(archive_path)
                 log(f"Downloaded {selected.get('name')} through {source}.")
                 break
             except Exception as exc:
@@ -623,15 +714,46 @@ def download_latest_release_asset(
         else:
             return None, "Release download failed: " + "; ".join(errors)
 
+        staging_dir = AUTO_MOBILEGAME_DIR / f".{repo_name}.extracting"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        staging_dir.mkdir(parents=True, exist_ok=True)
         try:
             log(f"Extracting {selected.get('name')}...")
-            with zipfile.ZipFile(archive_path) as archive:
-                _extract_zip_safely(archive, target_dir)
-            _flatten_single_directory(target_dir)
+            suffix = archive_path.suffix.lower()
+            if suffix == ".zip":
+                with zipfile.ZipFile(archive_path) as archive:
+                    bad_member = archive.testzip()
+                    if bad_member:
+                        raise ValueError(f"ZIP 校验失败: {bad_member}")
+                    _extract_zip_safely(archive, staging_dir)
+            elif suffix == ".7z":
+                _extract_7z_safely(archive_path, staging_dir)
+            else:
+                raise ValueError(f"Unsupported release archive: {suffix}")
+            _flatten_single_directory(staging_dir)
+
+            if target_dir.exists():
+                backup_dir = _next_backup_path(target_dir)
+                target_dir.rename(backup_dir)
+                log(f"Existing source checkout moved to {backup_dir}.")
+            staging_dir.rename(target_dir)
+            (target_dir / ".codex-release.json").write_text(
+                json.dumps(
+                    {
+                        "repository": github_repo,
+                        "asset": str(selected.get("name", "")),
+                        "downloaded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
             log(f"Release extracted to {target_dir}.")
             return target_dir, "Release downloaded"
         except Exception as exc:
-            shutil.rmtree(target_dir, ignore_errors=True)
+            shutil.rmtree(staging_dir, ignore_errors=True)
             return None, f"Release extract failed: {exc}"
 
 
@@ -651,10 +773,111 @@ def _flatten_single_directory(target_dir: Path) -> None:
 def _extract_zip_safely(archive: zipfile.ZipFile, target_dir: Path) -> None:
     root = target_dir.resolve()
     for member in archive.infolist():
-        destination = (target_dir / member.filename).resolve()
-        if destination != root and root not in destination.parents:
-            raise ValueError(f"Unsafe archive path: {member.filename}")
+        _validate_archive_member(member.filename, root)
     archive.extractall(target_dir)
+
+
+def _extract_7z_safely(archive_path: Path, target_dir: Path) -> None:
+    """Extract 7z archives with py7zr and fall back to 7z for BCJ2 archives."""
+    try:
+        from py7zr import SevenZipFile
+    except ImportError:
+        SevenZipFile = None
+
+    py7zr_error: Exception | None = None
+    if SevenZipFile is not None:
+        try:
+            with SevenZipFile(archive_path, mode="r") as archive:
+                root = target_dir.resolve()
+                for name in archive.getnames():
+                    _validate_archive_member(name, root)
+                archive.extractall(path=target_dir)
+            return
+        except ValueError:
+            # Keep archive path traversal failures fatal; do not let another
+            # extractor bypass the safety check.
+            raise
+        except Exception as exc:
+            # py7zr currently cannot decode some BCJ2/LZMA filter chains.
+            # Continue to the native 7z implementation instead of treating a
+            # supported archive as corrupt.
+            py7zr_error = exc
+            for child in target_dir.iterdir():
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+
+    executable = shutil.which("7z") or shutil.which("7za")
+    if not executable:
+        if py7zr_error is not None:
+            raise RuntimeError(
+                f"py7zr 解压失败且未找到 7z/7za 回退工具: {py7zr_error}"
+            ) from py7zr_error
+        raise RuntimeError(
+            "7z archive requires py7zr or 7z/7za on PATH; install the app dependencies and retry"
+        )
+
+    # Validate the member names before native extraction.  `-slt` emits an
+    # archive header first, then a separator and one `Path = ...` record per
+    # member.  Ignore the header because it can be an absolute archive path.
+    listing = subprocess.run(
+        [executable, "l", "-slt", str(archive_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    if listing.returncode != 0:
+        detail = (listing.stderr or listing.stdout or "unknown 7z listing error").strip()
+        raise RuntimeError(detail[-800:]) from py7zr_error
+    root = target_dir.resolve()
+    in_members = False
+    for line in listing.stdout.splitlines():
+        if line.strip() == "----------":
+            in_members = True
+        elif in_members and line.startswith("Path = "):
+            _validate_archive_member(line[7:], root)
+
+    tested = subprocess.run(
+        [executable, "t", str(archive_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600,
+        check=False,
+    )
+    if tested.returncode != 0:
+        detail = (tested.stderr or tested.stdout or "unknown 7z test error").strip()
+        raise RuntimeError(detail[-800:]) from py7zr_error
+    completed = subprocess.run(
+        [executable, "x", str(archive_path), f"-o{target_dir}", "-y"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "unknown 7z error").strip()
+        raise RuntimeError(detail[-800:])
+
+
+def _validate_archive_member(member_name: str, root: Path) -> None:
+    destination = (root / member_name).resolve()
+    if destination != root and root not in destination.parents:
+        raise ValueError(f"Unsafe archive path: {member_name}")
+
+
+def _next_backup_path(target_dir: Path) -> Path:
+    candidate = target_dir.with_name(target_dir.name + ".source-backup")
+    index = 2
+    while candidate.exists():
+        candidate = target_dir.with_name(target_dir.name + f".source-backup-{index}")
+        index += 1
+    return candidate
 
 
 def detect_game_type(repo_path: Path) -> str:
@@ -674,6 +897,8 @@ def detect_game_type(repo_path: Path) -> str:
         "ok-script" | "MaaFramework" | "python-script" | "gui-app" |
         "batch" | "shell-script" | "lua-script" | "unknown"
     """
+    return script_adapters.probe_project(repo_path).legacy_game_type
+
     files = {f.name.lower() for f in repo_path.iterdir() if f.is_file()}
 
     # ── 1. MaaFramework ──
@@ -718,37 +943,102 @@ def detect_game_type(repo_path: Path) -> str:
 def find_requirements(repo_path: Path) -> Optional[Path]:
     """查找仓库中的依赖声明文件。
 
-    优先级: requirements.txt > requirements.in > pyproject.toml
+    优先级: requirements.txt > requirements.in > setup.py/setup.cfg
+    注意: pyproject.toml 不可直接用于 `pip install -r`，另由
+    install_requirements 单独处理。
     Returns 文件路径或 None。
     """
-    for fname in ("requirements.txt", "requirements.in", "pyproject.toml"):
+    for fname in ("requirements.txt", "requirements.in"):
         candidate = repo_path / fname
         if candidate.exists():
             return candidate
+    # 退一步：setup.py / setup.cfg 表明是 Python 包
+    for fname in ("setup.py", "setup.cfg"):
+        if (repo_path / fname).exists():
+            return repo_path / fname
     return None
 
 
-def install_requirements(repo_path: Path, log_callback=None) -> tuple[bool, str]:
+def _resolve_project_python(repo_path: Path, log) -> Path | None:
+    """Select a project-owned interpreter without polluting the app Python."""
+    probe = script_adapters.probe_project(repo_path)
+    if probe.runtime.kind in {"bundled-python", "project-venv"}:
+        candidate = Path(probe.runtime.executable)
+        if candidate.is_file():
+            log(f"使用项目运行时: {candidate}")
+            return candidate
+
+    # A frozen control-center executable cannot safely create a venv from its
+    # embedded interpreter.  Keep the old in-process fallback in that case.
+    if getattr(sys, "frozen", False):
+        return None
+
+    venv_dir = repo_path / ".codex-venv"
+    python_path = venv_dir / "Scripts" / "python.exe"
+    if python_path.is_file():
+        log(f"使用项目虚拟环境: {python_path}")
+        return python_path
+    try:
+        log(f"创建项目独立虚拟环境: {venv_dir}")
+        result = subprocess.run(
+            [sys.executable, "-m", "venv", str(venv_dir)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            cwd=str(repo_path),
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        if result.returncode == 0 and python_path.is_file():
+            return python_path
+        detail = (result.stderr or result.stdout or "未知错误").strip()
+        log(f"创建项目虚拟环境失败: {detail[-500:]}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"创建项目虚拟环境异常: {exc}")
+    return None
+
+
+def install_requirements(repo_path: Path, log_callback=None, python_executable: Path | str | None = None) -> tuple[bool, str]:
     """自动安装 Python 依赖。
 
-    使用当前 Python 解释器执行 `pip install -r <requirements_file>`。
-    MaaFramework 类项目无 pip 依赖时自动跳过。
-
-    Returns:
-        (success, message)
+    策略：
+      1. 有 requirements.txt / requirements.in → `pip install -r <file>`
+      2. 有 setup.py / setup.cfg              → `pip install -e .`
+      3. 有 pyproject.toml                     → `pip install -e .`
+      4. 均无                                   → 跳过
     """
-    req_file = find_requirements(repo_path)
-    if req_file is None:
-        return True, "未检测到依赖文件，跳过安装"
-
     def _log(msg: str) -> None:
         if log_callback:
             log_callback(msg)
         print(f"[GameWizard] {msg}")
 
+    req_file = find_requirements(repo_path)
+
+    if req_file is None:
+        # 没有 requirements.txt / setup.py，尝试 pyproject.toml
+        if (repo_path / "pyproject.toml").exists():
+            selected_python = Path(python_executable) if python_executable else _resolve_project_python(repo_path, _log)
+            _log("检测到 pyproject.toml，执行 pip install -e . ...")
+            return _run_pip_install([], repo_path, _log, selected_python)
+        return True, "未检测到依赖文件，跳过安装"
+
+    selected_python = Path(python_executable) if python_executable else _resolve_project_python(repo_path, _log)
+
     _log(f"正在安装依赖: {req_file.name} ...")
 
-    # 构建 pip install 命令
+    # requirements.txt / requirements.in → pip install -r
+    if req_file.suffix in (".txt", ".in"):
+        return _run_pip_requirements(req_file, repo_path, _log, selected_python)
+
+    # setup.py / setup.cfg → pip install -e .
+    _log(f"检测到 {req_file.name}，执行 pip install -e . ...")
+    return _run_pip_install([], repo_path, _log, selected_python)
+
+
+def _run_pip_requirements(req_file: Path, repo_path: Path, log, python_executable: Path | None = None) -> tuple[bool, str]:
+    """通过 pip install -r 安装依赖。"""
+    # 规范化临时文件（处理编码 / 注释等）
     normalized_req = None
     try:
         requirements_text = req_file.read_bytes().decode("utf-8", errors="replace")
@@ -759,30 +1049,41 @@ def install_requirements(repo_path: Path, log_callback=None) -> tuple[bool, str]
     except OSError:
         normalized_req = req_file
 
-    pip_args = ["install", "-r", str(normalized_req), "--quiet", "--disable-pip-version-check"]
+    pip_args = ["install", "-r", str(normalized_req),
+                 "--quiet", "--disable-pip-version-check"]
+    return _run_pip(pip_args, repo_path, log, python_executable)
 
-    # EXE（PyInstaller 打包）环境下优先使用进程内 pip 安装，
-    # 避免 sys.executable（指向 EXE 自身）启动新 EXE 实例。
-    if getattr(sys, "frozen", False):
+
+def _run_pip_install(extra_args: list[str], repo_path: Path, log, python_executable: Path | None = None) -> tuple[bool, str]:
+    """通过 pip install . 安装项目及其依赖。"""
+    pip_args = ["install", "-e", ".", "--quiet", "--disable-pip-version-check"]
+    pip_args.extend(extra_args)
+    return _run_pip(pip_args, repo_path, log, python_executable)
+
+
+def _run_pip(pip_args: list[str], repo_path: Path, log, python_executable: Path | None = None) -> tuple[bool, str]:
+    """执行 pip 命令，支持 frozen（PyInstaller）和 subprocess 两种模式。"""
+    # EXE（PyInstaller 打包）环境下优先使用进程内 pip
+    if getattr(sys, "frozen", False) and python_executable is None:
         try:
             from pip._internal.cli.main import main as _pip_main
             exit_code = _pip_main(pip_args)
             if exit_code == 0:
-                _log("依赖安装完成 ✓")
+                log("依赖安装完成 ✓")
                 return True, "依赖安装成功"
             return False, f"pip install 返回 {exit_code}"
         except Exception:
             pass  # 回退到 subprocess
 
-    pip_cmd = [sys.executable, "-m", "pip", *pip_args]
-
+    # subprocess 回退
+    interpreter = str(python_executable or sys.executable)
+    pip_cmd = [interpreter, "-m", "pip", *pip_args]
     pip_env = os.environ.copy()
     pip_env.update({
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
         "PIP_NO_COLOR": "1",
     })
-
     try:
         result = subprocess.run(
             pip_cmd,
@@ -790,18 +1091,20 @@ def install_requirements(repo_path: Path, log_callback=None) -> tuple[bool, str]
             encoding="utf-8",
             errors="replace",
             env=pip_env,
-            timeout=300,  # 5 分钟超时，某些包可能很大
+            timeout=300,
             cwd=str(repo_path),
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         if result.returncode == 0:
-            _log("依赖安装完成 ✓")
+            log("依赖安装完成 ✓")
             return True, "依赖安装成功"
-        else:
-            error_summary = result.stderr.strip().split("\n")[-3:]  # 最后 3 行
-            error_msg = "; ".join(error_summary) or "未知错误"
-            _log(f"依赖安装失败: {error_msg}")
-            return False, f"pip install 失败: {error_msg}"
+        error_lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+        signal_words = ("error", "failed", "requires-python", "no matching", "could not", "cannot", "conflict")
+        relevant = [line for line in error_lines if any(word in line.lower() for word in signal_words)]
+        error_summary = (relevant or error_lines)[-6:]
+        error_msg = "; ".join(error_summary) or "未知错误"
+        log(f"依赖安装失败: {error_msg}")
+        return False, f"pip install 失败: {error_msg}"
     except subprocess.TimeoutExpired:
         return False, "依赖安装超时（超过 5 分钟）"
     except Exception as exc:
@@ -826,6 +1129,17 @@ def scan_repo_config(repo_path: Path, game_type: str) -> dict:
         "game_process_names": [],
         "close_game_after": False,
     }
+
+    # New adapter layer handles nested release layouts and project-specific
+    # runtimes.  Keep the legacy scanners below as a compatibility fallback
+    # for uncommon formats and older callers.
+    try:
+        adapted = script_adapters.adapter_config(repo_path)
+        if adapted.get("adapter_id") != "unknown":
+            config.update(adapted)
+            return config
+    except Exception:
+        pass
 
     if game_type == "ok-script":
         config.update(_scan_ok_script(repo_path))
@@ -1265,8 +1579,21 @@ class AddGameDialog(tk.Toplevel):
 
         self._add_labeled_entry(frame, row, "游戏ID:", "game_id"); row += 1
         self._add_labeled_entry(frame, row, "游戏名:", "name"); row += 1
-        self._add_labeled_entry(frame, row, "B站UID:", "bili_uid",
-                                placeholder="B站空间 URL 中 space.bilibili.com/ 后的数字"); row += 1
+
+        # B站 UID 行：输入框 + 自动搜索按钮
+        uid_frame = ttk.Frame(frame)
+        uid_frame.grid(row=row, column=0, columnspan=2, sticky="ew", padx=10, pady=3)
+        uid_frame.columnconfigure(1, weight=1)
+        ttk.Label(uid_frame, text="B站UID:", width=10).grid(row=0, column=0, sticky="w")
+        self._entries["bili_uid"] = ttk.Entry(uid_frame)
+        self._entries["bili_uid"].grid(row=0, column=1, sticky="ew", padx=(0, 4))
+        self._entries["bili_uid"].insert(0, self.config.bili_uid)
+        self._search_btn = ttk.Button(
+            uid_frame, text="🔍 自动搜索",
+            command=self._auto_search_uid,
+        )
+        self._search_btn.grid(row=0, column=2, sticky="e")
+        row += 1
 
         # 分隔线
         ttk.Separator(frame, orient="horizontal").grid(
@@ -1443,6 +1770,44 @@ class AddGameDialog(tk.Toplevel):
         return c
 
     # ---- 事件处理 ----
+    def _auto_search_uid(self) -> None:
+        """点击"自动搜索"按钮：调用 B站 API 搜索游戏官号并填入 UID 字段。"""
+        name = self._get("name")
+        if not name:
+            messagebox.showwarning("缺少游戏名", "请先填写游戏名再搜索", parent=self)
+            return
+
+        import asyncio as _asyncio
+        from bili_tracker import discover_official_account
+
+        self._search_btn.configure(text="⏳ 搜索中…", state="disabled")
+        self.update_idletasks()
+
+        try:
+            result = _asyncio.run(discover_official_account(name))
+            if result:
+                uid, uname = result
+                entry = self._entries.get("bili_uid")
+                if entry:
+                    entry.delete(0, "end")
+                    entry.insert(0, str(uid))
+                messagebox.showinfo("搜索成功",
+                    f"已找到「{name}」的 B站 官号：{uname}\nUID: {uid}",
+                    parent=self)
+            else:
+                messagebox.showwarning("未找到官号",
+                    f"未能自动找到「{name}」的 B站 官号。\n"
+                    "可能原因：\n"
+                    "  • 游戏名与 B站 官号名称不完全一致\n"
+                    "  • 该游戏未在 B站 开通官方账号\n\n"
+                    "请手动在 B站 搜索后，将 UID 填入上方输入框。\n"
+                    "小技巧：space.bilibili.com/ 后面的数字就是 UID。",
+                    parent=self)
+        except Exception as exc:
+            messagebox.showerror("搜索失败", f"自动搜索异常: {exc}", parent=self)
+        finally:
+            self._search_btn.configure(text="🔍 自动搜索", state="normal")
+
     def _on_confirm(self) -> None:
         """确认添加：校验必填字段，存储结果并关闭。"""
         config = self._collect()
@@ -1456,9 +1821,12 @@ class AddGameDialog(tk.Toplevel):
             return
 
         if self._tracking_only:
-            # 仅追踪：只需要 B站 UID
+            # 仅追踪：UID 为空时提示使用搜索按钮
             if not config.bili_uid:
-                messagebox.showwarning("缺少字段", "请输入B站UID", parent=self)
+                messagebox.showwarning("缺少 B站 UID",
+                    "请先点击「🔍 自动搜索」按钮搜索官号，\n"
+                    "或手动在 B站 找到官号后将 UID 填入输入框。",
+                    parent=self)
                 return
         else:
             # 完整模式：需要 GitHub 仓库
@@ -1651,6 +2019,34 @@ def write_game_config(result: GameWizardConfig) -> tuple[bool, str]:
         except Exception as exc:
             print(f"[GameWizard] bili_tracker.json 写入异常: {exc}")
             return True, f"games.json 已写入，但 bili_tracker.json 更新失败: {exc}"
+    else:
+        # 用户未手动填写 B站 UID → 尝试自动发现
+        try:
+            import asyncio as _asyncio
+            from bili_tracker import discover_official_account
+
+            async def _discover():
+                return await discover_official_account(result.name)
+
+            _result = _asyncio.run(_discover())
+            if _result:
+                _uid, _uname = _result
+                bili_data: dict = {"games": {}, "events": {}, "cache": {}}
+                if BILI_CONFIG_PATH.exists():
+                    raw = BILI_CONFIG_PATH.read_text(encoding="utf-8")
+                    if raw.strip():
+                        bili_data = json.loads(raw)
+                bili_games = bili_data.setdefault("games", {})
+                bili_games[result.game_id] = {"uid": _uid, "name": result.name}
+                BILI_CONFIG_PATH.write_text(
+                    json.dumps(bili_data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                msg = f"（已自动发现 B站 官号: {_uname} UID={_uid}）"
+                print(f"[GameWizard] bili_tracker.json 自动发现: {result.game_id} -> {_uname}({_uid})")
+                return True, f"游戏 '{result.name}' 添加成功！{msg}"
+        except Exception as _exc:
+            print(f"[GameWizard] B站 UID 自动发现失败: {_exc}")
 
     return True, f"游戏 '{result.name}' 添加成功！"
 

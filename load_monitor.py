@@ -128,8 +128,12 @@ def _load_scheduler_config():
         "gpu_threshold": 90,
         "load_check_interval_sec": 3,
         "timeout_minutes": 10,
+        "proxy_start_command": "",
+        "proxy_stop_command": "",
         "schedule_time": "",
         "auto_start_all_checked": False,
+        "shutdown_after_schedule": False,
+        "debug_capture_on_failure": True,
     }
     try:
         defaults.update(ConfigService(SCHEDULER_CONFIG_PATH.parent.parent).load_all()["scheduler"])

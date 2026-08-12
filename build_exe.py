@@ -33,9 +33,10 @@ hidden_imports = [
     "game_library_service", "game_wizard", "load_monitor",
     "log_scanner", "macro_service", "online_import_service",
     "process_manager", "scheduler", "task_runtime",
+    "script_adapters",
     "tray_service", "ui_entry", "update_checker", "updater",
     "self_updater",
-    "version", "wecom_bot",
+    "version", "wecom_bot", "notification_service",
     # app_ui 子模块
     "app_ui.crash_guard", "app_ui.gantt_timeline",
     "app_ui.setting_cards",
@@ -52,6 +53,7 @@ collect_all = [
     "qfluentwidgets",
     "bilibili_api",
     "pystray",
+    "py7zr",
 ]
 
 # 需要包含的额外数据文件
@@ -59,6 +61,7 @@ datas = [
     (str(PROJECT_DIR / "README.md"), "."),
     (str(PROJECT_DIR / "使用说明.md"), "."),
     (str(PROJECT_DIR / "requirements.txt"), "."),
+    (str(PROJECT_DIR / "default_game_registry.json"), "."),
 ]
 
 # 构建命令
@@ -70,11 +73,13 @@ cmd = [
     "--specpath", str(PROJECT_DIR / "build"),
     "--windowed",  # 无控制台窗口
     "--name", "Gacha-Game-Helper",
+    "--icon", str(PROJECT_DIR / "assets" / "gacha-game-helper.ico"),
     # maa 原生 DLL 作为二进制依赖
     # 添加数据文件
 ]
 for src, dst in datas:
     cmd.extend(["--add-data", f"{src};{dst}"])
+cmd.extend(["--add-data", f"{PROJECT_DIR / 'assets'};assets"])
 # 收集完整包
 for pkg in collect_all:
     cmd.extend(["--collect-all", pkg])
@@ -175,7 +180,7 @@ if _scripts_in_dist.exists():
 # 写一个给朋友看的说明
 readme_note = """\
 =================================
-  Gacha Game Helper - 解压即用版
+  gacha-game-helper - 解压即用版
 =================================
 
 使用方法：

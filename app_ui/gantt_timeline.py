@@ -179,6 +179,11 @@ class GanttTimeline(QWidget):
         for view in (self._header_view, self._side_view, self._main_view):
             view.setBackgroundBrush(QColor(self._colors["body"]))
 
+    def refresh_theme(self) -> None:
+        """Repaint the custom scene after the application theme changes."""
+        self._apply_theme()
+        self._render()
+
     def set_date_range(self, start: datetime, end: datetime) -> None:
         self._start = start.replace(hour=0, minute=0, second=0, microsecond=0)
         self._end = end.replace(hour=0, minute=0, second=0, microsecond=0)

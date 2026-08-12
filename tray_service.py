@@ -7,10 +7,11 @@ from typing import Callable
 
 
 class TrayService:
-    def __init__(self, title: str, on_show: Callable[[], None], on_quit: Callable[[], None]) -> None:
+    def __init__(self, title: str, on_show: Callable[[], None], on_quit: Callable[[], None], icon_path: Path | None = None) -> None:
         self.title = title
         self.on_show = on_show
         self.on_quit = on_quit
+        self.icon_path = icon_path
         self.icon = None
         self.error = ""
 
@@ -21,8 +22,11 @@ class TrayService:
         except ImportError as exc:
             self.error = f"托盘依赖不可用：{exc.name}"
             return False
-        image = Image.new("RGB", (32, 32), (38, 145, 198))
-        ImageDraw.Draw(image).text((10, 7), "M", fill="white")
+        if self.icon_path and self.icon_path.exists():
+            image = Image.open(self.icon_path).convert("RGBA")
+        else:
+            image = Image.new("RGB", (32, 32), (38, 145, 198))
+            ImageDraw.Draw(image).text((10, 7), "G", fill="white")
         self.icon = pystray.Icon(
             "MobileGameLauncher", image, self.title,
             pystray.Menu(

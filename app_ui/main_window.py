@@ -7,28 +7,36 @@ import re
 import asyncio
 import threading
 import json
+import sys
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QTimer, Qt, Signal
-from PySide6.QtWidgets import QApplication, QAbstractScrollArea, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget
+from PySide6.QtCore import QDate, QTimer, Qt, Signal, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPalette, QPixmap
+from PySide6.QtWidgets import QApplication, QAbstractScrollArea, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QDoubleSpinBox, QSpinBox, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel, CardWidget, FluentIcon, FluentWindow, InfoBar, InfoBarPosition, PrimaryPushButton,
-    PushButton, SettingCardGroup, StrongBodyLabel, SwitchSettingCard, TableWidget, TitleLabel,
+    PushButton, SettingCardGroup, StrongBodyLabel, SwitchButton, SwitchSettingCard, TableWidget,
+    TitleLabel,
 )
 
 from config_service import ConfigService
 from calendar_notification_service import CalendarNotificationService
+from ai_analyzer import AI_PROVIDER_PRESETS
 from app_ui.crash_guard import safe_slot
 from credential_store import CredentialStore
 from discovery_service import DiscoveryCandidate, DiscoveryService
 import mumu_detector
 from game_library_service import GameLibraryService
 from app_ui.gantt_timeline import GanttTimeline, SUBTYPE_COLORS, TYPE_LABELS
-from app_ui.setting_cards import ControlSettingCard
+from app_ui.guide_library import ExcludedGuidesDialog, GuideCard, GuideDetailDialog
+from app_ui.setting_cards import CollapsibleChannelCard, CollapsiblePanel, ControlSettingCard
 from macro_engine.storage import load_macro
 from macro_service import MacroService
 from online_import_service import OnlineImportService, RepositoryCandidate
+import script_adapters
+import power_mode_controller
 from scheduler import Scheduler, TaskRequest
 from tray_service import TrayService, set_boot_start
 from version import VERSION_LABEL
@@ -39,13 +47,13 @@ class Page(QWidget):
         super().__init__()
         self.setObjectName(title)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(14)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
         layout.addWidget(TitleLabel(title, self))
         if subtitle:
             layout.addWidget(BodyLabel(subtitle, self))
         self.content = QVBoxLayout()
-        layout.addLayout(self.content)
+        layout.addLayout(self.content, 1)
         layout.addStretch(1)
 
 
@@ -69,19 +77,40 @@ class ScrollablePage(QWidget):
         content_widget = QWidget(self.scroll_area)
         content_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(content_widget)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(14)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
         layout.addWidget(TitleLabel(title, content_widget))
         if subtitle:
             layout.addWidget(BodyLabel(subtitle, content_widget))
         self.content = QVBoxLayout()
         self.content.setSpacing(14)
-        layout.addLayout(self.content)
-        layout.addStretch(1)
+        layout.addLayout(self.content, 1)
         self.scroll_area.setWidget(content_widget)
 
 
 GAME_GROUP_OPTIONS = ["mumu模拟器（并行）", "mumu模拟器（独立）", "客户端（并行）", "客户端（独立）"]
+
+
+def calendar_event_blocks_scheduling(event) -> bool:
+    """Return whether a calendar event should exclude a game from daily scheduling.
+
+    The parser's low-level ``event_type`` can retain a release/update hint even
+    after the calendar AI has classified the visible event as an activity.  If
+    an AI classification is present, it is the user-facing source of truth;
+    only fall back to the parser type when no classification is available.
+    """
+    preview_text = " ".join(
+        str(getattr(event, field, "") or "")
+        for field in ("ai_subtype", "title", "raw_text")
+    ).casefold()
+    # A version preview/teaser announces future content; it is not a
+    # maintenance window and must not suppress the daily game script.
+    if any(token in preview_text for token in ("版本前瞻", "版本预告", "version preview", "version teaser")):
+        return False
+    ai_type = str(getattr(event, "ai_type", "") or "").strip()
+    if ai_type:
+        return ai_type in ("版本更新", "维护")
+    return str(getattr(event, "event_type", "") or "").strip() in ("version", "maintenance")
 
 
 class NoWheelComboBox(QComboBox):
@@ -114,11 +143,16 @@ class MainWindow(FluentWindow):
     online_import_finished = Signal(bool, str)
     update_check_finished = Signal(list)
     update_finished = Signal(bool, str)
-    calendar_ai_finished = Signal(str)
     calendar_reminder_finished = Signal(str)
     notification_finished = Signal(str)
     tray_show_requested = Signal()
     tray_quit_requested = Signal()
+    tracking_search_finished = Signal(str, object)  # game_name, result_or_None
+    code_scan_finished = Signal(str, str)
+    code_sync_finished = Signal(str)
+    guide_query_finished = Signal(str, object, str)
+    guide_titles_ready = Signal()
+    manual_launch_finished = Signal(str, bool, str)
 
     def __init__(self, base_dir: Path, game_factory: type) -> None:
         super().__init__()
@@ -134,23 +168,38 @@ class MainWindow(FluentWindow):
         self.events: queue.Queue = queue.Queue()
         self.scheduler = Scheduler(self.events)
         self._last_auto_start_key = ""
+        self._active_daily_auto_run = False
+        self._shutdown_scheduled = False
+        self._power_mode_restore_pending = False
+        self._daily_retry_tasks: list[TaskRequest] = []
+        self._last_calendar_trigger_date = ""
         self._last_status_reset_date = ""
         self._run_log_baselines: dict[str, dict] = {}
+        self._manual_launch_handles: list[object] = []
         self._loading_games = False
         self.runtime_status: dict[str, str] = {}
         self.version_status: dict[str, str] = {}
         self._quitting = False
         self._calendar_syncing = False
+        self._code_syncing = False
+        self._theme_loading = True
         # 宏录制前先锁定目标窗口，避免延迟倒计时结束时误抓到总控台或其它窗口。
         self._record_target_handle: int | None = None
         self._record_target_info = None
         self._record_target_game_id = ""
         self._record_target_capture_pending = False
-        self.tray = TrayService("手游脚本总控台", self._restore_from_tray, self._quit_from_tray)
+        self.icon_path = self._resource_path("assets/gacha-game-helper.ico")
+        self.icon_png_path = self._resource_path("assets/gacha-game-helper-icon.png")
+        self.setWindowIcon(QIcon(str(self.icon_path)))
+        self.navigationInterface.setExpandWidth(220)
+        self.navigationInterface.setMinimumExpandWidth(900)
+        self.setMinimumSize(900, 520)
+        self.tray = TrayService("抽卡手游助手", self._restore_from_tray, self._quit_from_tray, self.icon_png_path)
         self.games = []
-        self.setWindowTitle(f"手游脚本总控台 {VERSION_LABEL}")
-        self.resize(1220, 790)
+        self.setWindowTitle(f"抽卡手游助手 {VERSION_LABEL}")
+        self.resize(1180, 700)
         self._build_pages()
+        self.stackedWidget.currentChanged.connect(self._on_current_page_changed)
         self.overview_task_combo.currentTextChanged.connect(self._sync_task_selection)
         self.games_task_combo.currentTextChanged.connect(self._sync_task_selection)
         self.calendar_sync_finished.connect(self._on_calendar_sync_finished)
@@ -159,11 +208,16 @@ class MainWindow(FluentWindow):
         self.online_import_finished.connect(self._on_online_import_finished)
         self.update_check_finished.connect(self._on_update_check_finished)
         self.update_finished.connect(self._on_update_finished)
-        self.calendar_ai_finished.connect(self._on_calendar_ai_finished)
         self.calendar_reminder_finished.connect(self._on_calendar_reminder_finished)
         self.notification_finished.connect(self._on_notification_finished)
         self.tray_show_requested.connect(self._show_window)
         self.tray_quit_requested.connect(self._quit_application)
+        self.tracking_search_finished.connect(self._on_tracking_search_result)
+        self.code_scan_finished.connect(self._on_code_scan_finished)
+        self.code_sync_finished.connect(self._on_code_sync_finished)
+        self.guide_query_finished.connect(self._on_guide_query_finished)
+        self.guide_titles_ready.connect(self._reload_local_guide_candidates)
+        self.manual_launch_finished.connect(self._on_manual_launch_finished)
         self.reload_data()
         self.tray_available = self.tray.start()
         self.tray_status_label.setText("托盘状态：可用" if self.tray_available else f"托盘状态：{self.tray.error}")
@@ -176,7 +230,11 @@ class MainWindow(FluentWindow):
         self.calendar_timer = QTimer(self)
         self.calendar_timer.timeout.connect(lambda: self.sync_calendar(False))
         self.calendar_timer.start(6 * 60 * 60 * 1000)
+        self.code_sync_timer = QTimer(self)
+        self.code_sync_timer.timeout.connect(self.sync_codes_background)
+        self.code_sync_timer.start(6 * 60 * 60 * 1000)
         QTimer.singleShot(60 * 1000, lambda: self.sync_calendar(False))
+        QTimer.singleShot(90 * 1000, self.sync_codes_background)
         self.calendar_reminder_timer = QTimer(self)
         self.calendar_reminder_timer.timeout.connect(self.check_calendar_reminders)
         self.calendar_reminder_timer.start(2 * 60 * 60 * 1000)
@@ -185,13 +243,34 @@ class MainWindow(FluentWindow):
         self.status_reset_timer.timeout.connect(self._reset_daily_statuses)
         self.status_reset_timer.start(60 * 1000)
 
+    def _resource_path(self, relative: str) -> Path:
+        root = Path(getattr(sys, "_MEIPASS", self.base_dir))
+        return root / relative
+
     def _build_pages(self) -> None:
-        self.overview = Page("概览", "调度状态、系统资源与最近任务")
+        self.overview = ScrollablePage("概览", "调度状态、系统资源与最近任务")
         overview_status_card = SectionCard("运行状态", "实时显示调度器与系统资源占用", self.overview)
         self.overview_status = BodyLabel("调度器：空闲", self.overview)
         overview_status_card.content.addWidget(self.overview_status)
         self.resource_label = BodyLabel("CPU: -- | 内存: -- | GPU: -- | 运行: 0 | 队列: 0", self.overview)
         overview_status_card.content.addWidget(self.resource_label)
+        self.resource_bars = {}
+        for key, label in (("cpu", "CPU"), ("ram", "内存"), ("gpu", "GPU")):
+            row = QHBoxLayout()
+            row.addWidget(BodyLabel(label, self.overview))
+            bar = QProgressBar(self.overview)
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(10)
+            row.addWidget(bar, 1)
+            value_label = BodyLabel("--", self.overview)
+            value_label.hide()
+            row.addWidget(value_label)
+            overview_status_card.content.addLayout(row)
+            self.resource_bars[key] = (bar, value_label)
+        self.resource_threshold_label = BodyLabel("阈值：CPU -- | 可用内存下限 -- | GPU --", self.overview)
+        overview_status_card.content.addWidget(self.resource_threshold_label)
         self.overview.content.addWidget(overview_status_card)
         disclaimer_card = SectionCard("免责声明", "使用前请确认你理解以下风险", self.overview)
         disclaimer = BodyLabel(
@@ -200,10 +279,9 @@ class MainWindow(FluentWindow):
         )
         disclaimer.setWordWrap(True)
         disclaimer_card.content.addWidget(disclaimer)
-        self.overview.content.addWidget(disclaimer_card)
         overview_action_card = SectionCard("快捷运行", "选择公共任务；不支持时自动回退到游戏默认任务", self.overview)
         controls = QHBoxLayout()
-        start = PrimaryPushButton(FluentIcon.PLAY, "启动已选", self.overview)
+        start = PrimaryPushButton(FluentIcon.PLAY, "调度器批量启动", self.overview)
         start.clicked.connect(self.start_checked)
         stop = PushButton(FluentIcon.CLOSE, "停止调度", self.overview)
         stop.clicked.connect(self.stop_scheduler)
@@ -211,11 +289,13 @@ class MainWindow(FluentWindow):
         controls.addWidget(stop)
         self.overview_task_combo = QComboBox(self.overview)
         controls.insertWidget(0, self.overview_task_combo)
+        for control in (self.overview_task_combo, start, stop):
+            control.setFixedHeight(36)
         controls.addStretch(1)
         overview_action_card.content.addLayout(controls)
         self.overview.content.addWidget(overview_action_card)
 
-        self.games_page = Page("游戏库", "已发现和已导入的自动化任务")
+        self.games_page = ScrollablePage("游戏库", "已发现和已导入的自动化任务")
         game_tools_card = SectionCard("导入与管理", "导入操作只建立引用，不移动或删除原脚本目录", self.games_page)
         toolbar = QHBoxLayout()
         refresh = PushButton(FluentIcon.SYNC, "刷新", self.games_page)
@@ -226,15 +306,22 @@ class MainWindow(FluentWindow):
         import_external.clicked.connect(self.import_external_script)
         online = PrimaryPushButton(FluentIcon.SYNC, "在线获取脚本", self.games_page)
         online.clicked.connect(self.search_online_scripts)
-        check_updates = PushButton(FluentIcon.UPDATE, "检查更新", self.games_page)
+        check_updates = PrimaryPushButton(FluentIcon.UPDATE, "检查更新", self.games_page)
         check_updates.clicked.connect(self.check_updates)
         add_game = PushButton(FluentIcon.ADD, "添加游戏", self.games_page)
         add_game.clicked.connect(self.add_game_without_script)
         add_tracking = PushButton(FluentIcon.CALENDAR, "仅追踪动态", self.games_page)
         add_tracking.clicked.connect(self.add_tracking_game)
-        selected = PrimaryPushButton(FluentIcon.PLAY, "启动选中", self.games_page)
+        selected = PrimaryPushButton(FluentIcon.PLAY, "调度器启动选中", self.games_page)
         selected.clicked.connect(self.start_selected)
+        manual_start = PushButton(FluentIcon.PLAY, "仅启动", self.games_page)
+        manual_start.setToolTip("启动选中脚本，不加入调度器、日志或推送")
+        manual_start.clicked.connect(self.start_selected_only)
         self.games_task_combo = QComboBox(self.games_page)
+        for button in (refresh, scan, import_external, online, check_updates, add_game, add_tracking):
+            button.setFixedHeight(36)
+        for control in (self.games_task_combo, manual_start, selected):
+            control.setFixedHeight(36)
         toolbar.addWidget(refresh)
         toolbar.addWidget(scan)
         toolbar.addWidget(import_external)
@@ -248,6 +335,7 @@ class MainWindow(FluentWindow):
         run_toolbar.addStretch(1)
         run_toolbar.addWidget(BodyLabel("公共任务", self.games_page))
         run_toolbar.addWidget(self.games_task_combo)
+        run_toolbar.addWidget(manual_start)
         run_toolbar.addWidget(selected)
         game_tools_card.content.addLayout(run_toolbar)
         self.online_progress_bar = QProgressBar(self.games_page)
@@ -258,32 +346,84 @@ class MainWindow(FluentWindow):
         game_tools_card.content.addWidget(self.online_progress_bar)
         self.games_page.content.addWidget(game_tools_card)
         self.games_table = TableWidget(self.games_page)
-        self.games_table.setColumnCount(7)
-        self.games_table.setHorizontalHeaderLabels(["选择", "名称", "分组", "任务", "状态", "版本", "路径"])
+        self.games_table.setColumnCount(5)
+        self.games_table.setHorizontalHeaderLabels(["选择", "名称", "分组", "状态", "版本"])
         self.games_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        # Disable hover tracking so a row under the mouse cannot look like the
+        # selected game or affect the launch target.
+        self.games_table.setMouseTracking(False)
+        self.games_table.viewport().setMouseTracking(False)
         self.games_table.setAlternatingRowColors(True)
         self.games_table.horizontalHeader().setStretchLastSection(True)
         self.games_table.itemChanged.connect(self._on_game_item_changed)
-        self.games_table.currentCellChanged.connect(self._on_game_selection_changed)
+        self.games_table.itemSelectionChanged.connect(self._on_game_selection_changed)
         game_splitter = QSplitter(Qt.Orientation.Horizontal, self.games_page)
-        game_splitter.addWidget(self.games_table)
+        task_panel = QFrame(game_splitter)
+        task_panel.setMinimumWidth(300)
+        task_layout = QVBoxLayout(task_panel)
+        task_layout.setContentsMargins(0, 0, 0, 0)
+        task_layout.setSpacing(8)
+        task_header = QWidget(task_panel)
+        task_header.setFixedHeight(32)
+        task_header_layout = QHBoxLayout(task_header)
+        task_header_layout.setContentsMargins(0, 0, 0, 0)
+        task_header_layout.addWidget(StrongBodyLabel("任务详情", task_header))
+        task_header_layout.addStretch(1)
+        task_layout.addWidget(task_header)
+        task_layout.addWidget(self.games_table, 1)
+        game_splitter.addWidget(task_panel)
         detail_panel = QFrame(game_splitter)
+        detail_panel.setMinimumWidth(300)
         detail_layout = QVBoxLayout(detail_panel)
-        detail_title = QHBoxLayout()
-        detail_title.addWidget(TitleLabel("游戏详情", detail_panel))
+        detail_header = QWidget(detail_panel)
+        detail_header.setFixedHeight(32)
+        detail_title = QHBoxLayout(detail_header)
+        detail_title.setContentsMargins(0, 0, 0, 0)
+        detail_title.addWidget(StrongBodyLabel("游戏详情", detail_header))
         detail_title.addStretch(1)
-        help_button = PushButton("!", detail_panel)
-        help_button.setToolTip("查看配置项说明")
-        help_button.setFixedWidth(32)
-        help_button.clicked.connect(self.show_game_config_help)
-        detail_title.addWidget(help_button)
-        detail_layout.addLayout(detail_title)
-        self.game_detail = QPlainTextEdit(detail_panel)
+        detail_layout.addWidget(detail_header)
+        self.game_detail_tabs = QTabWidget(detail_panel)
+        detail_tab = QWidget(self.game_detail_tabs)
+        detail_tab_layout = QVBoxLayout(detail_tab)
+        detail_tab_layout.setContentsMargins(0, 0, 0, 0)
+        self.game_detail = QPlainTextEdit(detail_tab)
         self.game_detail.setReadOnly(True)
-        detail_layout.addWidget(self.game_detail)
-        detail_actions = QHBoxLayout()
-        record_launch = PrimaryPushButton(FluentIcon.CAMERA, "录制启动宏", detail_panel)
+        detail_tab_layout.addWidget(self.game_detail)
+        self.game_detail_tabs.addTab(detail_tab, "总控配置")
+
+        code_tab = QWidget(self.game_detail_tabs)
+        code_tab_layout = QVBoxLayout(code_tab)
+        code_tab_layout.setContentsMargins(0, 0, 0, 0)
+        code_toolbar = QHBoxLayout()
+        self.code_status_label = BodyLabel("兑换码：尚未读取", code_tab)
+        self.code_clear_copied_button = PushButton(FluentIcon.DELETE, "一键清除", code_tab)
+        self.code_clear_copied_button.setToolTip("隐藏当前游戏所有已经复制过的兑换码")
+        self.code_clear_copied_button.clicked.connect(self.clear_copied_redemption_codes)
+        self.code_scan_button = PrimaryPushButton(FluentIcon.SYNC, "立即扫描", code_tab)
+        self.code_scan_button.clicked.connect(self.scan_selected_codes)
+        code_toolbar.addWidget(self.code_status_label, 1)
+        code_toolbar.addWidget(self.code_clear_copied_button)
+        code_toolbar.addWidget(self.code_scan_button)
+        code_tab_layout.addLayout(code_toolbar)
+        self.code_table = QTableWidget(code_tab)
+        self.code_table.setColumnCount(6)
+        self.code_table.setHorizontalHeaderLabels(["兑换码", "操作", "状态", "有效期", "来源", "置信度"])
+        self.code_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.code_table.setAlternatingRowColors(True)
+        self.code_table.horizontalHeader().setStretchLastSection(True)
+        code_tab_layout.addWidget(self.code_table)
+        self.game_detail_tabs.addTab(code_tab, "兑换码")
+        detail_layout.addWidget(self.game_detail_tabs)
+        detail_actions = QVBoxLayout()
+        detail_actions_row1 = QHBoxLayout()
+        detail_actions_row2 = QHBoxLayout()
+        record_launch = PushButton(FluentIcon.CAMERA, "录制启动宏", detail_panel)
         record_launch.clicked.connect(self.record_launch_macro)
+        record_stop = PushButton(FluentIcon.CAMERA, "录制结束宏", detail_panel)
+        record_stop.clicked.connect(self.record_stop_macro)
+        open_folder = PushButton(FluentIcon.FOLDER, "打开目录", detail_panel)
+        open_folder.setToolTip("在文件管理器中打开当前游戏脚本目录")
+        open_folder.clicked.connect(self.open_selected_game_folder)
         edit = PushButton(FluentIcon.EDIT, "编辑", detail_panel)
         edit.clicked.connect(self.edit_selected_game)
         move_up = PushButton(FluentIcon.UP, "上移", detail_panel)
@@ -294,17 +434,29 @@ class MainWindow(FluentWindow):
         update.clicked.connect(self.update_selected_game)
         remove = PushButton(FluentIcon.DELETE, "删除", detail_panel)
         remove.clicked.connect(self.delete_selected_game)
-        for button in (record_launch, edit, move_up, move_down, update, remove):
-            detail_actions.addWidget(button)
+        for button in (open_folder, edit, move_up, move_down, remove):
+            detail_actions_row1.addWidget(button)
+        for button in (record_launch, record_stop, update):
+            detail_actions_row2.addWidget(button)
+        for button in (open_folder, edit, move_up, move_down, remove, record_launch, record_stop, update):
+            button.setFixedHeight(36)
+        detail_actions.addLayout(detail_actions_row1)
+        detail_actions.addLayout(detail_actions_row2)
         detail_layout.addLayout(detail_actions)
         game_splitter.addWidget(detail_panel)
-        game_splitter.setSizes([820, 360])
-        game_splitter.setMinimumHeight(340)
-        game_content_card = SectionCard("游戏与任务详情", "勾选项会加入批量启动；右侧可编辑总控层配置", self.games_page)
-        game_content_card.content.addWidget(game_splitter)
-        self.games_page.content.addWidget(game_content_card)
+        game_splitter.setSizes([500, 500])
+        game_splitter.setStretchFactor(0, 1)
+        game_splitter.setStretchFactor(1, 1)
+        game_splitter.setCollapsible(0, False)
+        game_splitter.setCollapsible(1, False)
+        game_splitter.setMinimumHeight(220)
+        game_splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        game_content_card = SectionCard(parent=self.games_page)
+        game_content_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        game_content_card.content.addWidget(game_splitter, 1)
+        self.games_page.content.addWidget(game_content_card, 1)
 
-        self.macros_page = Page("宏库", "前台输入宏。运行前会验证目标窗口、分辨率和 DPI。")
+        self.macros_page = ScrollablePage("宏库", "前台输入宏。运行前会验证目标窗口、分辨率和 DPI。")
         macro_action_card = SectionCard("宏操作", "宏按游戏分组并依照顺序加入计划任务", self.macros_page)
         macro_tools = QHBoxLayout()
         self.record_macro_btn = PrimaryPushButton(FluentIcon.CAMERA, "录制宏", self.macros_page)
@@ -350,15 +502,21 @@ class MainWindow(FluentWindow):
         macro_tools.addWidget(move_down)
         macro_tools.addStretch(1)
         # 录制设置开关：录制前/中可切换绝对坐标模式与是否记录鼠标移动
-        self.abs_mode_check = QCheckBox("绝对坐标", self.macros_page)
+        self.abs_mode_check = SwitchButton("", self.macros_page)
+        self.abs_mode_check.setOnText("")
+        self.abs_mode_check.setOffText("")
         self.abs_mode_check.setChecked(True)
         self.abs_mode_check.setToolTip("勾选：坐标锁定到屏幕位置，窗口移动后可能点偏\n不勾选：坐标相对窗口客户区，窗口移动后仍可正确定位")
-        self.record_move_check = QCheckBox("记录鼠标移动", self.macros_page)
+        self.record_move_check = SwitchButton("", self.macros_page)
+        self.record_move_check.setOnText("")
+        self.record_move_check.setOffText("")
         self.record_move_check.setChecked(True)
         self.record_move_check.setToolTip("不勾选时只记录按键和点击，忽略纯移动事件")
         record_settings = QHBoxLayout()
         record_settings.addWidget(QLabel("录制选项：", self.macros_page))
+        record_settings.addWidget(QLabel("绝对坐标", self.macros_page))
         record_settings.addWidget(self.abs_mode_check)
+        record_settings.addWidget(QLabel("记录鼠标移动", self.macros_page))
         record_settings.addWidget(self.record_move_check)
         record_settings.addStretch(1)
         macro_action_card.content.addLayout(macro_tools)
@@ -389,19 +547,20 @@ class MainWindow(FluentWindow):
         self.macros_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.macros_table.setAlternatingRowColors(True)
         self.macros_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.macros_table.setMinimumHeight(260)
+        self.macros_table.setMinimumHeight(180)
         macro_table_card = SectionCard("已保存宏", "选择一项后可运行、排序或切换计划状态", self.macros_page)
         macro_table_card.content.addWidget(self.macros_table)
         self.macros_page.content.addWidget(macro_table_card)
 
-        self.calendar_page = Page("更新日历", "B 站游戏更新事件在此查看和筛选。")
+        self.calendar_page = ScrollablePage("游戏日历", "游戏事件在此查看和筛选（基于B站官号动态）")
         calendar_tools = QHBoxLayout()
         refresh_calendar = PushButton(FluentIcon.SYNC, "读取缓存", self.calendar_page)
         refresh_calendar.clicked.connect(self.reload_calendar)
         sync_calendar = PrimaryPushButton(FluentIcon.UPDATE, "后台刷新", self.calendar_page)
         sync_calendar.clicked.connect(lambda: self.sync_calendar(True))
-        self.calendar_ai_button = PushButton(FluentIcon.INFO, "AI 精炼", self.calendar_page)
-        self.calendar_ai_button.clicked.connect(self.analyze_calendar)
+        self.calendar_guide_button = PushButton(FluentIcon.SEARCH, "到攻略图页", self.calendar_page)
+        self.calendar_guide_button.setToolTip("带入当前事件的游戏和主题，不会立即访问 B 站")
+        self.calendar_guide_button.clicked.connect(self.prepare_guide_query_from_event)
         self.calendar_max_dynamics = QSpinBox(self.calendar_page)
         self.calendar_max_dynamics.setRange(1, 100)
         self.calendar_max_dynamics.setPrefix("抓取 ")
@@ -427,7 +586,7 @@ class MainWindow(FluentWindow):
         self.calendar_end_date.dateChanged.connect(self.reload_calendar)
         calendar_tools.addWidget(refresh_calendar)
         calendar_tools.addWidget(sync_calendar)
-        calendar_tools.addWidget(self.calendar_ai_button)
+        calendar_tools.addWidget(self.calendar_guide_button)
         calendar_tools.addWidget(self.calendar_max_dynamics)
         calendar_tools.addWidget(self.calendar_game_filter)
         calendar_tools.addWidget(self.calendar_type_filter)
@@ -435,6 +594,13 @@ class MainWindow(FluentWindow):
         calendar_tools.addWidget(self.calendar_start_date)
         calendar_tools.addWidget(self.calendar_end_date)
         calendar_tools.addStretch(1)
+        for control in (
+            refresh_calendar, sync_calendar, self.calendar_guide_button,
+            self.calendar_max_dynamics, self.calendar_game_filter,
+            self.calendar_type_filter, self.calendar_view_filter,
+            self.calendar_start_date, self.calendar_end_date,
+        ):
+            control.setFixedHeight(36)
         self.calendar_page.content.addLayout(calendar_tools)
         self.calendar_status_label = BodyLabel("", self.calendar_page)
         self.calendar_page.content.addWidget(self.calendar_status_label)
@@ -445,36 +611,105 @@ class MainWindow(FluentWindow):
         )
         # 日历内部使用甘特图自己的滚动条承载事件行；固定外框高度，
         # 避免读取/筛选动态后根据 sceneRect 重新计算总窗口高度。
-        self.calendar_gantt.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.calendar_gantt.setFixedHeight(430)
-        self.calendar_page.content.addWidget(self.calendar_gantt)
+        # Ignore the scene's row-based size hint so the calendar can shrink to
+        # the available viewport and use extra height when the window grows.
+        self.calendar_gantt.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.calendar_gantt.setMinimumHeight(180)
+        self.calendar_page.content.addWidget(self.calendar_gantt, 1)
         self.calendar_legend = BodyLabel(self.calendar_page)
         self.calendar_legend.setWordWrap(True)
         self.calendar_legend.setText("<b>颜色图例：</b>" + GanttTimeline.legend_html() + "&nbsp;&nbsp;<span style='color:#e74c3c'>|</span> 今天")
         self.calendar_page.content.addWidget(self.calendar_legend)
         self.calendar_event_detail = QTextBrowser(self.calendar_page)
         self.calendar_event_detail.setOpenExternalLinks(True)
-        self.calendar_event_detail.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.calendar_event_detail.setFixedHeight(112)
+        self.calendar_event_detail.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.calendar_event_detail.setMinimumHeight(100)
         self.calendar_event_detail.setPlaceholderText("点击甘特图中的事件可查看详情；B 站来源链接可直接打开。")
         self.calendar_page.content.addWidget(self.calendar_event_detail)
 
+        self.guides_page = ScrollablePage("攻略图", "浏览游戏攻略图，支持B站在线查询和缓存")
+        self._guide_status_filter: str | None = None
+        self._guide_title_backfill_started: set[str] = set()
+        self._guide_current_page = 1
+        self._guide_page_size = 12
+        self._guide_status_buttons: dict[str, PushButton] = {}
+
+        guide_query_card = SectionCard(parent=self.guides_page)
+        guide_query_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        guide_query_row = QHBoxLayout()
+        self.guide_query_game_combo = QComboBox(self.guides_page)
+        self.guide_query_game_combo.setMinimumWidth(220)
+        self.guide_query_game_combo.currentIndexChanged.connect(self._on_guide_game_changed)
+        self.guide_query_character = QComboBox(self.guides_page)
+        self.guide_query_character.setEditable(True)
+        self.guide_query_character.setFixedWidth(220)
+        self.guide_query_character.lineEdit().setPlaceholderText("角色（自动追加攻略词）")
+        self.guide_query_character.currentTextChanged.connect(lambda text: self._on_guide_query_input_changed(self.guide_query_character, text))
+        self.guide_query_subject = QComboBox(self.guides_page)
+        self.guide_query_subject.setEditable(True)
+        self.guide_query_subject.setFixedWidth(220)
+        self.guide_query_subject.lineEdit().setPlaceholderText("主题（不追加攻略词）")
+        self.guide_query_subject.currentTextChanged.connect(lambda text: self._on_guide_query_input_changed(self.guide_query_subject, text))
+        self.guide_query_button = PrimaryPushButton(FluentIcon.SEARCH, "在线搜索攻略", self.guides_page)
+        self.guide_query_button.clicked.connect(self.query_guides_manually)
+        guide_query_row.addWidget(BodyLabel("游戏", self.guides_page))
+        guide_query_row.addWidget(self.guide_query_game_combo)
+        guide_query_row.addWidget(BodyLabel("角色", self.guides_page))
+        guide_query_row.addWidget(self.guide_query_character)
+        guide_query_row.addWidget(BodyLabel("主题", self.guides_page))
+        guide_query_row.addWidget(self.guide_query_subject)
+        guide_query_row.addStretch(1)
+        guide_query_row.addWidget(self.guide_query_button)
+        guide_query_card.content.addLayout(guide_query_row)
+        self.guides_page.content.addWidget(guide_query_card)
+
+        guide_result_card = SectionCard(parent=self.guides_page)
+        guide_result_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        status_row = QHBoxLayout()
+        for key, label in ((None, "全部可见"), ("candidate", "待验证"), ("confirmed", "已确认"), ("failed", "抓取失败")):
+            button = PushButton(label, self.guides_page)
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked=False, value=key: self._set_guide_status_filter(value))
+            self._guide_status_buttons[str(key)] = button
+            status_row.addWidget(button)
+        status_row.addStretch(1)
+        excluded = PushButton("查看已排除", self.guides_page)
+        excluded.clicked.connect(self._show_excluded_guides)
+        status_row.addWidget(excluded)
+        guide_result_card.content.addLayout(status_row)
+        self.guide_status_label = BodyLabel("尚未读取本地候选", self.guides_page)
+        guide_result_card.content.addWidget(self.guide_status_label)
+        self.guide_grid_widget = QWidget(self.guides_page)
+        self.guide_grid_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.guide_grid = QGridLayout(self.guide_grid_widget)
+        self.guide_grid.setContentsMargins(0, 4, 0, 4)
+        self.guide_grid.setHorizontalSpacing(12)
+        self.guide_grid.setVerticalSpacing(12)
+        for column in range(3):
+            self.guide_grid.setColumnStretch(column, 1)
+        guide_result_card.content.addWidget(self.guide_grid_widget, 1)
+        self.guide_pagination = QHBoxLayout()
+        self.guide_pagination.addStretch(1)
+        guide_result_card.content.addLayout(self.guide_pagination)
+        self.guides_page.content.addWidget(guide_result_card, 1)
+
         self.logs_page = Page("运行日志", "调度、宏与配置健康事件")
-        log_card = SectionCard("实时日志", "仅显示本次总控台运行期间产生的消息", self.logs_page)
+        log_card = SectionCard("实时日志", "仅显示本次运行期间产生的消息", self.overview)
         log_tools = QHBoxLayout()
-        copy_log = PushButton(FluentIcon.COPY, "复制全部", self.logs_page)
+        copy_log = PushButton(FluentIcon.COPY, "复制全部", self.overview)
         copy_log.clicked.connect(lambda: QApplication.clipboard().setText(self.log_view.toPlainText()))
-        clear_log = PushButton(FluentIcon.DELETE, "清空", self.logs_page)
+        clear_log = PushButton(FluentIcon.DELETE, "清空", self.overview)
         clear_log.clicked.connect(lambda: self.log_view.clear())
         log_tools.addWidget(copy_log)
         log_tools.addWidget(clear_log)
         log_tools.addStretch(1)
         log_card.content.addLayout(log_tools)
-        self.log_view = QPlainTextEdit(self.logs_page)
+        self.log_view = QPlainTextEdit(self.overview)
         self.log_view.setReadOnly(True)
-        self.log_view.setMinimumHeight(420)
+        self.log_view.setMinimumHeight(140)
         log_card.content.addWidget(self.log_view)
-        self.logs_page.content.addWidget(log_card)
+        self.overview.content.addWidget(log_card)
+        self.overview.content.addWidget(disclaimer_card)
 
         self.settings_page = ScrollablePage("设置", "调度、通知、凭据和配置健康")
         self._replace_settings_with_unified_cards()
@@ -482,7 +717,7 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.games_page, FluentIcon.GAME, "游戏库")
         self.addSubInterface(self.macros_page, FluentIcon.COMMAND_PROMPT, "宏库")
         self.addSubInterface(self.calendar_page, FluentIcon.CALENDAR, "更新日历")
-        self.addSubInterface(self.logs_page, FluentIcon.DOCUMENT, "运行日志")
+        self.addSubInterface(self.guides_page, FluentIcon.PHOTO, "攻略图")
         self.addSubInterface(self.settings_page, FluentIcon.SETTING, "设置")
         return
 
@@ -492,6 +727,14 @@ class MainWindow(FluentWindow):
             item = self.settings_page.content.takeAt(0)
             if widget := item.widget():
                 widget.deleteLater()
+
+        self.settings_sections: dict[str, CollapsiblePanel] = {}
+
+        def add_settings_section(title: str, group: SettingCardGroup) -> CollapsiblePanel:
+            panel = CollapsiblePanel(title, group, self.settings_page)
+            self.settings_sections[title] = panel
+            self.settings_page.content.addWidget(panel)
+            return panel
 
         scheduler_group = SettingCardGroup("常规调度", self.settings_page)
         self.timeout_input = QSpinBox(scheduler_group)
@@ -513,11 +756,60 @@ class MainWindow(FluentWindow):
         self.auto_start_check = SwitchSettingCard(
             FluentIcon.PLAY, "每日自动启动", "到设定时间启动已勾选的游戏和计划宏", parent=scheduler_group
         )
+        self.calendar_exclude_check = SwitchSettingCard(
+            FluentIcon.CALENDAR,
+            "维护/版本更新时跳过",
+            "日历检测到维护事件时，自动跳过对应游戏的每日定时调度；版本前瞻不会跳过",
+            parent=scheduler_group,
+        )
+        self.retry_failed_check = SwitchSettingCard(
+            FluentIcon.SYNC,
+            "失败/超时后自动重试",
+            "每日首次调度结束后，再运行上一轮失败或超时的游戏脚本一次",
+            parent=scheduler_group,
+        )
+        self.shutdown_after_schedule_check = SwitchSettingCard(
+            FluentIcon.CLOSE,
+            "自动调度完成后关机",
+            "每日自动调度全部成功完成后，延迟 60 秒关机；失败、超时或手动停止不会关机",
+            parent=scheduler_group,
+        )
+        self.mechrevo_power_mode_check = SwitchSettingCard(
+            FluentIcon.SPEED_HIGH,
+            "调度器控制电脑功率模式",
+            "仅针对机械革命：调度开始前切换到游戏模式，全部任务结束后恢复办公模式；其他电脑或切换失败不会影响调度",
+            parent=scheduler_group,
+        )
         scheduler_group.addSettingCard(ControlSettingCard(FluentIcon.SETTING, "脚本超时（分钟）", "单个脚本允许的最长运行时间", self.timeout_input, scheduler_group))
         scheduler_group.addSettingCard(ControlSettingCard(FluentIcon.SETTING, "最大并发（任务数）", "同时运行的脚本任务数量", self.concurrent_input, scheduler_group))
         scheduler_group.addSettingCard(ControlSettingCard(FluentIcon.CALENDAR, "每日自启动时间", "关闭每日自动启动开关则不会触发", schedule_time_widget, scheduler_group))
         scheduler_group.addSettingCard(self.auto_start_check)
-        self.settings_page.content.addWidget(scheduler_group)
+        scheduler_group.addSettingCard(self.calendar_exclude_check)
+        scheduler_group.addSettingCard(self.retry_failed_check)
+        scheduler_group.addSettingCard(self.shutdown_after_schedule_check)
+        scheduler_group.addSettingCard(self.mechrevo_power_mode_check)
+        add_settings_section("常规调度", scheduler_group)
+
+        proxy_group = SettingCardGroup("代理设置", self.settings_page)
+        self.proxy_start_command_input = QLineEdit(proxy_group)
+        self.proxy_start_command_input.setPlaceholderText("例如：代理程序.exe --start")
+        self.proxy_stop_command_input = QLineEdit(proxy_group)
+        self.proxy_stop_command_input.setPlaceholderText("例如：代理程序.exe --stop")
+        proxy_group.addSettingCard(ControlSettingCard(
+            FluentIcon.SETTING,
+            "代理启动命令",
+            "启用游戏详情中的代理开关后执行；没有命令行接口可留空",
+            self.proxy_start_command_input,
+            proxy_group,
+        ))
+        proxy_group.addSettingCard(ControlSettingCard(
+            FluentIcon.SETTING,
+            "代理关闭命令",
+            "脚本完成、失败或超时后执行；没有命令行接口可留空",
+            self.proxy_stop_command_input,
+            proxy_group,
+        ))
+        add_settings_section("代理设置", proxy_group)
 
         advanced_group = SettingCardGroup("高级调度阈值", self.settings_page)
         self.cpu_threshold_input = QSpinBox(advanced_group)
@@ -532,30 +824,193 @@ class MainWindow(FluentWindow):
         advanced_group.addSettingCard(ControlSettingCard(FluentIcon.SETTING, "可用内存下限（MB）", "可用内存不足时暂缓开始新任务", self.ram_threshold_input, advanced_group))
         advanced_group.addSettingCard(ControlSettingCard(FluentIcon.SETTING, "GPU 阈值（%）", "高于此占用时暂缓开始新任务", self.gpu_threshold_input, advanced_group))
         advanced_group.addSettingCard(ControlSettingCard(FluentIcon.SYNC, "负载检查间隔（秒）", "资源阈值的轮询频率", self.load_interval_input, advanced_group))
-        self.settings_page.content.addWidget(advanced_group)
+        add_settings_section("高级调度阈值", advanced_group)
 
         notify_group = SettingCardGroup("通知与 AI", self.settings_page)
         self.notify_script_check = SwitchSettingCard(FluentIcon.DOCUMENT, "脚本运行通知", "推送脚本完成、失败和超时日志", parent=notify_group)
         self.notify_calendar_check = SwitchSettingCard(FluentIcon.CALENDAR, "日历更新通知", "仅推送尚未通知过的更新事件", parent=notify_group)
         self.ai_enabled_check = SwitchSettingCard(FluentIcon.INFO, "启用 AI 分析", "分析脚本异常日志和日历内容", parent=notify_group)
-        self.ai_model_input = QLineEdit(notify_group)
-        self.ai_model_input.setPlaceholderText("默认 deepseek-chat")
+        self.ai_provider_input = QComboBox(notify_group)
+        self.ai_provider_input.addItems(list(AI_PROVIDER_PRESETS))
+        self.ai_model_input = QComboBox(notify_group)
+        self.ai_provider_input.currentTextChanged.connect(self._on_ai_provider_changed)
         self.ai_key_input = QLineEdit(notify_group)
         self.ai_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_key_input.setPlaceholderText("DeepSeek API Key")
-        self.wecom_input = QLineEdit(notify_group)
-        self.wecom_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.wecom_input.setPlaceholderText("企业微信机器人 Webhook")
-        save_credentials = PrimaryPushButton(FluentIcon.SAVE, "保存凭据", notify_group)
-        save_credentials.clicked.connect(self.save_credentials)
+        self.ai_key_input.setPlaceholderText("当前 AI 供应商 API Key")
+
+        # Each domestic channel owns one visible switch.  Credentials are
+        # separate setting-card rows so they remain usable at narrow widths.
+        self.notification_channel_checks: dict[str, SwitchSettingCard] = {}
+        channel_specs = [
+            ("wecom", "企业微信", "推送脚本结果和日历更新"),
+            ("dingtalk", "钉钉", "机器人 Webhook，支持加签"),
+            ("feishu", "飞书", "机器人 Webhook，支持签名模式"),
+            ("wxpusher", "WxPusher", "AppToken + UID 或 SPT"),
+            ("serverchan", "Server酱", "SendKey 推送"),
+            ("qmsg", "Qmsg", "服务地址、Key、QQ 用户和机器人 QQ"),
+            ("email", "QQ/163 邮箱", "授权码发送；SMTP 仅作为底层传输"),
+        ]
+        for channel, title, description in channel_specs:
+            switch = SwitchSettingCard(FluentIcon.SYNC, title, description)
+            self.notification_channel_checks[channel] = switch
+
+        self.notification_credential_fields: dict[str, QLineEdit] = {}
+        self.notification_credential_cards: dict[str, ControlSettingCard] = {}
+        def add_credential(key: str, title: str, description: str, placeholder: str, *, password: bool = True) -> QLineEdit:
+            field = QLineEdit(notify_group)
+            field.setEchoMode(QLineEdit.EchoMode.Password if password else QLineEdit.EchoMode.Normal)
+            field.setPlaceholderText(placeholder)
+            self.notification_credential_fields[key] = field
+            self.notification_credential_cards[key] = ControlSettingCard(
+                FluentIcon.DOCUMENT, title, description, field, notify_group
+            )
+            return field
+
+        self.wecom_input = add_credential(
+            "wecom_webhook", "企业微信 Webhook", "企业微信机器人地址；仅保存到 Windows 凭据管理器", "企业微信机器人 Webhook"
+        )
+        add_credential("dingtalk_token", "钉钉 Token", "机器人 access_token；仅保存到 Windows 凭据管理器", "钉钉机器人 Token")
+        add_credential("dingtalk_secret", "钉钉加签 Secret", "启用机器人加签时填写", "钉钉加签 Secret")
+        add_credential("feishu_webhook", "飞书 Webhook", "飞书机器人地址；仅保存到 Windows 凭据管理器", "飞书机器人 Webhook")
+        add_credential("feishu_secret", "飞书签名 Secret", "飞书机器人启用签名模式时填写", "飞书签名 Secret")
+        add_credential("wxpusher_app_token", "WxPusher AppToken", "普通推送模式使用", "WxPusher AppToken")
+        add_credential("wxpusher_uids", "WxPusher UID", "多个 UID 用逗号分隔", "UID1,UID2", password=False)
+        add_credential("wxpusher_spt", "WxPusher SPT", "简易推送模式；填写后优先使用 SPT", "WxPusher SPT")
+        add_credential("serverchan_sendkey", "Server酱 SendKey", "仅保存到 Windows 凭据管理器", "SendKey")
+        add_credential("qmsg_server", "Qmsg 服务地址", "默认 https://qmsg.zendee.cn", "Qmsg 服务地址", password=False)
+        add_credential("qmsg_key", "Qmsg Key", "Qmsg 接口 Key", "Qmsg Key")
+        add_credential("qmsg_qq", "Qmsg QQ 用户", "接收消息的 QQ 号码", "QQ 号码", password=False)
+        add_credential("qmsg_bot_qq", "Qmsg 机器人 QQ", "可选机器人 QQ 号码", "机器人 QQ 号码", password=False)
+        add_credential("email_account", "QQ/163 邮箱", "邮箱账号；按域名自动选择 SMTP", "例如 user@qq.com", password=False)
+        add_credential("email_to", "邮件接收地址", "留空则发送给邮箱账号自身", "接收地址（可选）", password=False)
+        add_credential("email_authorization_code", "邮箱授权码", "QQ/163 邮箱授权码，不是登录密码", "邮箱授权码")
+        add_credential("smtp_host", "SMTP 主机", "可选；QQ/163 留空自动匹配", "smtp.qq.com（可选）", password=False)
+        add_credential("smtp_port", "SMTP 端口", "465 使用 SSL，587 使用 STARTTLS", "465 或 587", password=False)
+        add_credential("smtp_ssl", "SMTP SSL", "可选，填 1/0；默认按端口判断", "1 或 0", password=False)
+        add_credential("smtp_starttls", "SMTP STARTTLS", "可选，填 1/0；587 默认启用", "1 或 0", password=False)
+
+        channel_credentials = {
+            "wecom": ["wecom_webhook"],
+            "dingtalk": ["dingtalk_token", "dingtalk_secret"],
+            "feishu": ["feishu_webhook", "feishu_secret"],
+            "wxpusher": ["wxpusher_app_token", "wxpusher_uids", "wxpusher_spt"],
+            "serverchan": ["serverchan_sendkey"],
+            "qmsg": ["qmsg_server", "qmsg_key", "qmsg_qq", "qmsg_bot_qq"],
+            "email": [
+                "email_account", "email_to", "email_authorization_code",
+                "smtp_host", "smtp_port", "smtp_ssl", "smtp_starttls",
+            ],
+        }
         notify_group.addSettingCard(self.notify_script_check)
         notify_group.addSettingCard(self.notify_calendar_check)
         notify_group.addSettingCard(self.ai_enabled_check)
-        notify_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "AI 模型", "兼容 DeepSeek 的模型名；默认 deepseek-chat", self.ai_model_input, notify_group))
-        notify_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "DeepSeek API Key", "启用 AI 后用于分析日志和更新；仅保存到 Windows 凭据管理器", self.ai_key_input, notify_group))
-        notify_group.addSettingCard(ControlSettingCard(FluentIcon.DOCUMENT, "企业微信 Webhook", "把运行结果和日历更新推送至指定群聊；仅保存到 Windows 凭据管理器", self.wecom_input, notify_group))
+        self.notification_channel_panels: dict[str, CollapsibleChannelCard] = {}
+        for channel, *_ in channel_specs:
+            panel = CollapsibleChannelCard(
+                self.notification_channel_checks[channel],
+                [self.notification_credential_cards[key] for key in channel_credentials[channel]],
+                notify_group,
+            )
+            self.notification_channel_panels[channel] = panel
+            notify_group.addSettingCard(panel)
+        notify_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "AI 供应商", "选择供应商后，模型下拉框会自动更新；Base URL 使用内置预设", self.ai_provider_input, notify_group))
+        notify_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "AI 模型", "按供应商选择可用模型规格", self.ai_model_input, notify_group))
+        notify_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "AI API Key", "当前 AI 供应商 API Key；仅保存到 Windows 凭据管理器", self.ai_key_input, notify_group))
+        save_credentials = PrimaryPushButton(FluentIcon.SAVE, "保存凭据", notify_group)
+        save_credentials.clicked.connect(self.save_credentials)
         notify_group.addSettingCard(ControlSettingCard(FluentIcon.SAVE, "保存敏感凭据", "凭据不会写入 JSON 配置文件", save_credentials, notify_group))
-        self.settings_page.content.addWidget(notify_group)
+        add_settings_section("通知与 AI", notify_group)
+
+        code_discovery_group = SettingCardGroup("兑换码抓取", self.settings_page)
+        self.bili_codes_enabled = SwitchSettingCard(FluentIcon.SYNC, "启用兑换码抓取", "扫描官号动态和 B 站全站搜索；不读取官号投稿列表", parent=code_discovery_group)
+        self.bili_codes_search_pages = QSpinBox(code_discovery_group)
+        self.bili_codes_search_pages.setRange(1, 3)
+        self.bili_codes_comment_pages = QSpinBox(code_discovery_group)
+        self.bili_codes_comment_pages.setRange(1, 20)
+        self.bili_codes_comment_posts = QSpinBox(code_discovery_group)
+        self.bili_codes_comment_posts.setRange(0, 50)
+        self.bili_codes_interval = QSpinBox(code_discovery_group)
+        self.bili_codes_interval.setRange(2000, 60000)
+        self.bili_codes_interval.setSuffix(" ms")
+        cookie_fields_panel = QWidget(code_discovery_group)
+        cookie_fields_layout = QVBoxLayout(cookie_fields_panel)
+        cookie_fields_layout.setContentsMargins(0, 0, 0, 0)
+        cookie_fields_layout.setSpacing(6)
+        self.bili_cookie_fields: dict[str, QLineEdit] = {}
+        for cookie_name in ("SESSDATA", "bili_jct", "buvid3", "buvid4", "DedeUserID", "ac_time_value"):
+            field = QLineEdit(cookie_fields_panel)
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+            field.setPlaceholderText("粘贴等号后面的 Cookie 值")
+            card = ControlSettingCard(
+                FluentIcon.INFO,
+                f"B 站 Cookie：{cookie_name}",
+                "仅保存到 Windows Credential Manager，不写入 JSON",
+                field,
+                cookie_fields_panel,
+            )
+            cookie_fields_layout.addWidget(card)
+            self.bili_cookie_fields[cookie_name] = field
+        self.bili_cookie_panel = CollapsiblePanel(
+            "B 站登录 Cookie（展开后逐项填写）",
+            cookie_fields_panel,
+            code_discovery_group,
+        )
+        save_bili_credentials = PrimaryPushButton(FluentIcon.SAVE, "保存 B 站凭据", code_discovery_group)
+        save_bili_credentials.clicked.connect(self.save_bili_credentials)
+        bili_cookie_help = PushButton(FluentIcon.INFO, "获取步骤说明", code_discovery_group)
+        bili_cookie_help.clicked.connect(self.show_bili_cookie_help)
+        code_discovery_group.addSettingCard(self.bili_codes_enabled)
+        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.SEARCH, "搜索页数", "默认 1 页；2～3 页用于可选深度搜索", self.bili_codes_search_pages, code_discovery_group))
+        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.DOCUMENT, "评论页数", "仅在正文命中兑换相关内容后读取评论", self.bili_codes_comment_pages, code_discovery_group))
+        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.DOCUMENT, "评论来源上限", "每次扫描最多读取多少条动态或搜索结果的评论；设为 0 可关闭评论抓取", self.bili_codes_comment_posts, code_discovery_group))
+        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.SYNC, "请求间隔", "请求间隔越短越容易触发 B 站风控", self.bili_codes_interval, code_discovery_group))
+        code_discovery_group.addSettingCard(self.bili_cookie_panel)
+        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.SAVE, "保存 B 站凭据", "至少填写 SESSDATA；其它字段按需填写后保存", save_bili_credentials, code_discovery_group))
+        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "Cookie 获取说明", "登录 B 站后从浏览器开发者工具复制 Cookie 值", bili_cookie_help, code_discovery_group))
+        add_settings_section("兑换码抓取", code_discovery_group)
+
+        guide_discovery_group = SettingCardGroup("攻略图抓取", self.settings_page)
+        self.bili_guides_enabled = SwitchSettingCard(FluentIcon.SEARCH, "启用攻略图抓取", "读取优先账号动态和 B 站全站搜索；不读取账号投稿列表", parent=guide_discovery_group)
+        self.bili_guides_frame_fallback = SwitchSettingCard(FluentIcon.INFO, "允许视频抽帧兜底", "直接图片不可用时才尝试首尾抽帧，可能产生不准确候选", parent=guide_discovery_group)
+        self.bili_guides_search_pages = QSpinBox(guide_discovery_group)
+        self.bili_guides_search_pages.setRange(1, 20)
+        self.bili_guides_comment_pages = QSpinBox(guide_discovery_group)
+        self.bili_guides_comment_pages.setRange(1, 20)
+        self.bili_guides_comment_posts = QSpinBox(guide_discovery_group)
+        self.bili_guides_comment_posts.setRange(0, 50)
+        self.bili_guides_max_images = QSpinBox(guide_discovery_group)
+        self.bili_guides_max_images.setRange(1, 50)
+        self.bili_guides_max_images.setSuffix(" 张")
+        self.bili_guides_cache_max = QSpinBox(guide_discovery_group)
+        self.bili_guides_cache_max.setRange(16, 10240)
+        self.bili_guides_cache_max.setSuffix(" MB")
+        self.bili_guides_cache_ttl = QSpinBox(guide_discovery_group)
+        self.bili_guides_cache_ttl.setRange(1, 3650)
+        self.bili_guides_cache_ttl.setSuffix(" 天")
+        guide_discovery_group.addSettingCard(self.bili_guides_enabled)
+        guide_discovery_group.addSettingCard(self.bili_guides_frame_fallback)
+        guide_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.SEARCH, "搜索页数", "每条攻略查询最多读取的 B 站搜索页数", self.bili_guides_search_pages, guide_discovery_group))
+        guide_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.DOCUMENT, "评论页数", "命中攻略内容后，每个来源最多读取的评论页数", self.bili_guides_comment_pages, guide_discovery_group))
+        guide_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.DOCUMENT, "评论来源上限", "每次查找最多读取多少条动态或搜索结果的评论；设为 0 可关闭评论抓取", self.bili_guides_comment_posts, guide_discovery_group))
+        guide_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.PHOTO, "攻略图数量上限", "累计到此数量后停止后续搜索和评论抓取；默认 4 张", self.bili_guides_max_images, guide_discovery_group))
+        guide_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.FOLDER, "预览缓存上限", "仅缓存本地预览；来源链接和候选元数据会保留", self.bili_guides_cache_max, guide_discovery_group))
+        guide_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.DELETE, "缓存保留时间", "用于后续清理未确认的媒体预览", self.bili_guides_cache_ttl, guide_discovery_group))
+        add_settings_section("攻略图抓取", guide_discovery_group)
+
+        appearance_group = SettingCardGroup("项目视觉", self.settings_page)
+        self.theme_mode_combo = QComboBox(appearance_group)
+        self.theme_mode_combo.addItems(["深色", "浅色"])
+        self.theme_mode_combo.currentTextChanged.connect(self._on_theme_mode_changed)
+        appearance_group.addSettingCard(
+            ControlSettingCard(
+                FluentIcon.BRUSH,
+                "项目视觉",
+                "选择项目整体使用的浅色或深色界面",
+                self.theme_mode_combo,
+                appearance_group,
+            )
+        )
+        add_settings_section("项目视觉", appearance_group)
 
         background_group = SettingCardGroup("后台运行", self.settings_page)
         self.close_behavior_combo = QComboBox(background_group)
@@ -566,7 +1021,7 @@ class MainWindow(FluentWindow):
         background_group.addSettingCard(ControlSettingCard(FluentIcon.CLOSE, "关闭窗口时", "默认保留在系统托盘，以继续日历提醒", self.close_behavior_combo, background_group))
         background_group.addSettingCard(self.boot_start_check)
         background_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "托盘状态", "托盘菜单提供显示窗口和退出", self.tray_status_label, background_group))
-        self.settings_page.content.addWidget(background_group)
+        add_settings_section("后台运行", background_group)
 
         maintenance_group = SettingCardGroup("配置维护", self.settings_page)
         self.health_label = BodyLabel("正在检查", maintenance_group)
@@ -580,16 +1035,16 @@ class MainWindow(FluentWindow):
         maintenance_group.addSettingCard(ControlSettingCard(FluentIcon.FOLDER, "配置目录", str(self.service.config_dir), open_config, maintenance_group))
         maintenance_group.addSettingCard(ControlSettingCard(FluentIcon.SYNC, "环境发现", "重新扫描本机上的脚本运行环境", rescan, maintenance_group))
         maintenance_group.addSettingCard(ControlSettingCard(FluentIcon.SAVE, "应用设置", "保存调度、通知和后台运行选项", save_scheduler, maintenance_group))
-        self.settings_page.content.addWidget(maintenance_group)
+        add_settings_section("配置维护", maintenance_group)
 
         # ── 关于与更新 ────────────────────────────
         about_group = SettingCardGroup("关于与更新", self.settings_page)
         self.version_label = BodyLabel(VERSION_LABEL, about_group)
         check_app_update = PushButton(FluentIcon.UPDATE, "检查应用更新", about_group)
         check_app_update.clicked.connect(self._check_app_update)
-        about_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "当前版本", f"Gacha Game Helper {VERSION_LABEL}", self.version_label, about_group))
+        about_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "当前版本", f"gacha-game-helper {VERSION_LABEL}", self.version_label, about_group))
         about_group.addSettingCard(ControlSettingCard(FluentIcon.UPDATE, "应用更新", "从 GitHub 检查新版本并自动更新", check_app_update, about_group))
-        self.settings_page.content.addWidget(about_group)
+        add_settings_section("关于与更新", about_group)
 
     @safe_slot
     def reload_data(self) -> None:
@@ -604,12 +1059,18 @@ class MainWindow(FluentWindow):
             checked.setCheckState(Qt.CheckState.Checked if game.id in checked_ids else Qt.CheckState.Unchecked)
             checked.setData(Qt.ItemDataRole.UserRole, game.id)
             self.games_table.setItem(row, 0, checked)
-            values = [game.name, ", ".join(game.task_profiles.keys()) or game.default_task, self.runtime_status.get(game.id, game.display_status()), self.version_status.get(game.id, "-"), game.path]
-            for column, value in enumerate(values, start=1):
-                self.games_table.setItem(row, column, QTableWidgetItem(str(value)))
+            values = [game.name, self.runtime_status.get(game.id, game.display_status()), self.version_status.get(game.id, "-")]
+            # 列顺序：0选择 1名称 2分组(下拉框) 3状态 4版本
+            for col_idx, value in zip([1, 3, 4], values):
+                self.games_table.setItem(row, col_idx, QTableWidgetItem(str(value)))
             group_combo = NoWheelComboBox(self.games_table)
             group_combo.addItems(GAME_GROUP_OPTIONS)
             group_combo.setCurrentText(game.concurrent_group)
+            group_combo.setAutoFillBackground(False)
+            group_combo.setStyleSheet(
+                "NoWheelComboBox { background: transparent; border: none; }"
+                "NoWheelComboBox::drop-down { border: none; }"
+            )
             group_combo.currentTextChanged.connect(
                 lambda value, game_id=game.id: self._update_game_group(game_id, value)
             )
@@ -658,6 +1119,15 @@ class MainWindow(FluentWindow):
         self.health_label.setText("配置健康：正常" if report.is_healthy else "配置健康：" + "；".join(issue.message for issue in report.issues))
         self._load_scheduler_settings(config["scheduler"])
         self.reload_calendar()
+        current_row = self._selected_game_row()
+        if current_row < 0 and self.games:
+            current_row = 0
+            self.games_table.setCurrentCell(0, 1)
+            self.games_table.selectRow(0)
+        if 0 <= current_row < len(self.games):
+            self._show_game_detail(current_row, self.games_table.currentColumn())
+        else:
+            self._show_game_detail(-1, 0)
 
     def _update_game_group(self, game_id: str, value: str) -> None:
         if self._loading_games:
@@ -666,10 +1136,10 @@ class MainWindow(FluentWindow):
         old_pre_launch = ""
         for game in self.games:
             if game.id == game_id:
-                old_pre_launch = game.pre_launch
+                old_pre_launch = getattr(game, "mumu_pre_launch", "") or game.pre_launch
                 game.concurrent_group = value
                 break
-        self._show_game_detail(self.games_table.currentRow(), 2)
+        self._show_game_detail(self._selected_game_row(), 2)
 
         # 改为 mumu 组但 pre_launch 为空时自动触发模拟器检测
         if "mumu" in value and not old_pre_launch:
@@ -690,15 +1160,35 @@ class MainWindow(FluentWindow):
         QTimer.singleShot(0, lambda: self._show_mumu_dialog(game_id, game_name, install, instances))
 
     @safe_slot
-    def start_checked(self) -> None:
+    def start_checked(self, excluded_game_ids: set[str] | None = None,
+                      excluded_events: dict[str, str] | None = None,
+                      send_start_notification: bool = True,
+                      is_daily_auto: bool = False) -> None:
+        """启动所有已勾选游戏的任务。
+
+        Args:
+            excluded_game_ids: 每日自动调度时被日历事件排除的游戏 ID 集合。
+            excluded_events: game_id → event_title 映射，用于通知中说明排除原因。
+            send_start_notification: 是否发送本次调度的待运行清单。
+            is_daily_auto: 是否为每日自动调度首轮，用于首轮结束后的失败重试。
+        """
         if self.scheduler.is_running():
             self._info("调度器正在运行", "请先停止当前任务")
             return
         requested = self.overview_task_combo.currentText() or "使用游戏默认任务"
         checked_ids = self.library.checked_ids()
+        exclude_set = excluded_game_ids or set()
+        event_map = excluded_events or {}
+        excluded_info: list[dict[str, str]] = []
         tasks = []
         for game in self.games:
             if game.id not in checked_ids or not game.enabled or game.tracking_only or not game.launch_file:
+                continue
+            if game.id in exclude_set:
+                excluded_info.append({
+                    "game_name": game.name,
+                    "event_title": event_map.get(game.id, ""),
+                })
                 continue
             task_name, fallback = self.library.resolve_task(game, requested)
             if fallback:
@@ -706,14 +1196,22 @@ class MainWindow(FluentWindow):
             tasks.append(TaskRequest(game=game, task_name=task_name))
         games_by_id = {game.id: game for game in self.games}
         tasks.extend(self.macro_service.scheduled_task_requests({
-            game_id: game for game_id, game in games_by_id.items() if game.enabled and game_id in checked_ids
+            game_id: game for game_id, game in games_by_id.items() if game.enabled and game_id in checked_ids and game_id not in exclude_set
         }))
+        if excluded_info:
+            names = "、".join(item["game_name"] for item in excluded_info)
+            self.log_view.appendPlainText(f"⏭️ 因日历事件跳过 {len(excluded_info)} 个游戏：{names}")
+            self._info("已跳过维护/更新游戏", f"跳过 {len(excluded_info)} 个：{names}")
         if not tasks:
             self._info("没有可运行任务", "请先在游戏库导入游戏或完成首次扫描")
             return
-        self._prepare_run(tasks)
-        self.scheduler.submit_tasks(tasks)
-        self.scheduler.start()
+        self._prepare_run(tasks, excluded_info=excluded_info if excluded_info else None)
+        if not self._begin_run_with_power_mode(tasks):
+            self._info("调度器忙碌", "已有调度任务正在提交或运行")
+            return
+        self._active_daily_auto_run = is_daily_auto
+        if send_start_notification and self.service.load_all()["scheduler"].get("notify_script_log", True):
+            self._notify_scheduler_start(tasks, excluded_info or None)
         self.overview_status.setText(f"调度器：运行中（{len(tasks)} 个任务）")
 
     @safe_slot
@@ -724,7 +1222,7 @@ class MainWindow(FluentWindow):
         避免 pythonw 无控制台下槽函数异常被静默吞掉。
         """
         self.log_view.appendPlainText("[启动选中] 按钮已触发，开始处理…")
-        row = self.games_table.currentRow()
+        row = self._selected_game_row()
         if row < 0 or row >= len(self.games):
             self._info("请选择游戏", "在游戏库中选择一个可运行的游戏")
             return
@@ -735,7 +1233,7 @@ class MainWindow(FluentWindow):
         if game.tracking_only:
             self._info("仅追踪动态", f"{game.name} 不包含可运行任务")
             return
-        if not game.launch_file:
+        if not game.launch_file and not getattr(game, "adapter_id", "") and not getattr(game, "task_mode", ""):
             self._info("启动配置不完整", "请先编辑游戏并填写启动文件，或在宏库运行已绑定的宏")
             return
         if self.scheduler.is_running():
@@ -746,11 +1244,64 @@ class MainWindow(FluentWindow):
             self.log_view.appendPlainText(f"{game.name} 不支持所选任务，已使用默认任务“{task_name}”")
         tasks = [TaskRequest(game=game, task_name=task_name)]
         self._prepare_run(tasks)
-        self.scheduler.submit_tasks(tasks)
-        self.scheduler.start()
+        if not self._begin_run_with_power_mode(tasks):
+            self._info("调度器忙碌", "已有调度任务正在提交或运行")
+            return
+        self._notify_scheduler_start(tasks)
         self.log_view.appendPlainText(f"已提交启动：{game.name} / {task_name}")
 
-    def _prepare_run(self, tasks: list[TaskRequest]) -> None:
+    @safe_slot
+    def start_selected_only(self) -> None:
+        """Start the selected script without entering the Scheduler."""
+        row = self._selected_game_row()
+        if row < 0 or row >= len(self.games):
+            self._info("未选择游戏", "请先在游戏库中选择一个可运行的游戏")
+            return
+        game = self.games[row]
+        if not game.enabled:
+            self._info("游戏未启用", f"{game.name} 已禁用，无法启动")
+            return
+        if game.tracking_only:
+            self._info("仅追踪动态", f"{game.name} 不包含可运行任务")
+            return
+        if not game.launch_file and not getattr(game, "adapter_id", "") and not getattr(game, "task_mode", ""):
+            self._info("启动配置不完整", "请先编辑游戏并填写启动文件")
+            return
+        task_name, fallback = self.library.resolve_task(game, self.games_task_combo.currentText())
+        if fallback:
+            task_name = task_name or getattr(game, "default_task", "") or ""
+        threading.Thread(
+            target=self._start_selected_only_worker,
+            args=(game, task_name),
+            daemon=True,
+            name="manual-script-launch",
+        ).start()
+
+    def _start_selected_only_worker(self, game, task_name: str) -> None:
+        try:
+            from task_runtime import ProcessTaskHandle
+            mumu_pre_launch = str(getattr(game, "mumu_pre_launch", "") or "").strip()
+            handle = ProcessTaskHandle(
+                game,
+                task_name,
+                pre_launch_override=mumu_pre_launch or None,
+            )
+            started, message = handle.start()
+            if started:
+                # Keep the runtime object alive, but deliberately do not poll
+                # or terminate it: this launch is outside Scheduler control.
+                self._manual_launch_handles.append(handle)
+            self.manual_launch_finished.emit(game.name, started, message)
+        except Exception as exc:
+            self.manual_launch_finished.emit(game.name, False, f"启动异常: {exc}")
+
+    def _on_manual_launch_finished(self, game_name: str, ok: bool, message: str) -> None:
+        if ok:
+            self._info("脚本已启动", f"{game_name} 已启动（不受调度器管理）")
+        else:
+            self._info("脚本启动失败", f"{game_name}: {message}")
+
+    def _prepare_run(self, tasks: list[TaskRequest], excluded_info: list[dict[str, str]] | None = None) -> None:
         self.runtime_status.clear()
         for game in self.games:
             self._refresh_game_status_row(game.id)
@@ -762,18 +1313,36 @@ class MainWindow(FluentWindow):
                     log_scanner.record_baseline(task.game, self._run_log_baselines)
         except Exception as exc:
             self.log_view.appendPlainText(f"日志基线记录失败：{exc}")
-        if self.service.load_all()["scheduler"].get("notify_script_log", True):
-            names = "、".join(task.game.name for task in tasks)
-            threading.Thread(
-                target=self._push_start_notification,
-                args=(len(tasks), names), daemon=True, name="notify-start",
-            ).start()
+        # Scheduler-start notification, when requested, is sent after
+        # begin_run() accepts the task list. The standalone "仅启动" path
+        # never calls this helper.
 
-    def _push_start_notification(self, total: int, names: str) -> None:
+    def _notify_scheduler_start(
+        self,
+        tasks: list[TaskRequest],
+        excluded_info: list[dict[str, str]] | None = None,
+    ) -> None:
+        if not self.service.load_all()["scheduler"].get("notify_script_log", True):
+            return
+        names = "、".join(dict.fromkeys(task.game.name for task in tasks))
+        threading.Thread(
+            target=self._push_start_notification,
+            args=(len(tasks), names, excluded_info),
+            daemon=True,
+            name="notify-scheduler-start",
+        ).start()
+
+    def _push_start_notification(self, total: int, names: str, excluded_info: list[dict[str, str]] | None = None) -> None:
         try:
             import wecom_bot
-            ok = wecom_bot.push_start(total, names)
-            self.notification_finished.emit("启动通知已发送" if ok else "启动通知发送失败")
+            if excluded_info:
+                ok = wecom_bot.push_start_with_exclusions(total, names, excluded_info)
+            else:
+                ok = wecom_bot.push_start(total, names)
+            detail = wecom_bot.last_notification_failure()
+            self.notification_finished.emit(
+                "启动通知已发送" if ok else "启动通知发送失败" + (f"：{detail}" if detail else "")
+            )
         except Exception as exc:
             self.notification_finished.emit("启动通知发送失败：" + str(exc))
 
@@ -781,9 +1350,89 @@ class MainWindow(FluentWindow):
     def stop_scheduler(self) -> None:
         self.scheduler.stop()
 
+    def _begin_run_with_power_mode(self, tasks: list[TaskRequest]) -> bool:
+        """Switch before the scheduler thread starts and roll back on rejection."""
+        restore_was_pending = self._power_mode_restore_pending
+        self._activate_scheduler_power_mode()
+        try:
+            accepted = self.scheduler.begin_run(tasks)
+        except Exception:
+            if not restore_was_pending:
+                self._restore_scheduler_power_mode()
+            raise
+        if not accepted and not restore_was_pending:
+            self._restore_scheduler_power_mode()
+        return accepted
+
+    def _activate_scheduler_power_mode(self) -> None:
+        """Best-effort Mechrevo game mode; never blocks task submission."""
+        if self._power_mode_restore_pending:
+            return
+        config = self.service.load_all().get("scheduler", {})
+        if not config.get("mechrevo_power_mode_enabled", False):
+            return
+        # Even an unverified request may have changed firmware state. Always
+        # attempt the office-mode restore when this scheduler run terminates.
+        self._power_mode_restore_pending = True
+        try:
+            ok = power_mode_controller.set_mode(power_mode_controller.MECHREVO_MODE_GAME)
+        except Exception as exc:  # defensive boundary around OEM integration
+            ok = False
+            self.log_view.appendPlainText(f"功率模式联动忽略异常：{exc}")
+        if ok:
+            self.log_view.appendPlainText("功率模式联动：已确认切换到游戏模式")
+        else:
+            self.log_view.appendPlainText(
+                f"功率模式联动：未能切换到游戏模式（{power_mode_controller.describe_capability()}），继续调度"
+            )
+
+    def _restore_scheduler_power_mode(self) -> None:
+        """Restore office mode after the final scheduler run, best effort."""
+        if not self._power_mode_restore_pending:
+            return
+        try:
+            ok = power_mode_controller.set_mode(power_mode_controller.MECHREVO_MODE_OFFICE)
+        except Exception as exc:
+            ok = False
+            self.log_view.appendPlainText(f"功率模式恢复忽略异常：{exc}")
+        self._power_mode_restore_pending = False
+        self.log_view.appendPlainText(
+            "功率模式联动：已确认恢复办公模式" if ok else "功率模式联动：恢复办公模式失败，不影响调度"
+        )
+
     def _selected_game(self):
-        row = self.games_table.currentRow()
+        row = self._selected_game_row()
         return self.games[row] if 0 <= row < len(self.games) else None
+
+    def _selected_game_row(self) -> int:
+        """Return the explicitly selected row, not a hover/current index."""
+        selection_model = self.games_table.selectionModel()
+        if selection_model is None:
+            return -1
+        rows = selection_model.selectedRows()
+        return rows[0].row() if rows else -1
+
+    @safe_slot
+    def open_selected_game_folder(self) -> None:
+        """Open the selected game's directory in Windows Explorer."""
+        game = self._selected_game()
+        if game is None:
+            self._info("未选择游戏", "请先在游戏库中选择一个游戏")
+            return
+        path = Path(str(getattr(game, "path", ""))).expanduser()
+        if path.is_file():
+            path = path.parent
+        if not path.exists():
+            self._info("目录不存在", str(path))
+            return
+        try:
+            # os.startfile is the most reliable Windows Explorer hand-off. Qt is
+            # retained as a fallback for packaged/runtime environments where it
+            # is unavailable.
+            os.startfile(str(path))
+        except Exception:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                self._info("无法打开游戏目录", str(path))
 
     def _selected_record_game(self):
         game_id = self.record_game_combo.currentData() if hasattr(self, "record_game_combo") else None
@@ -791,8 +1440,9 @@ class MainWindow(FluentWindow):
             return next((game for game in self.games if game.id == game_id), None)
         return self._selected_game()
 
-    def _on_game_selection_changed(self, row: int, column: int, *_args) -> None:
-        self._show_game_detail(row, column)
+    def _on_game_selection_changed(self, *_args) -> None:
+        row = self._selected_game_row()
+        self._show_game_detail(row, self.games_table.currentColumn())
         if not hasattr(self, "record_game_combo") or not 0 <= row < len(self.games):
             return
         game_id = self.games[row].id
@@ -906,96 +1556,402 @@ class MainWindow(FluentWindow):
     def _show_game_detail(self, row: int, _column: int, *_args) -> None:
         if not 0 <= row < len(self.games):
             self.game_detail.clear()
+            self.code_table.setRowCount(0)
+            self.code_status_label.setText("兑换码：未选择游戏")
             return
         game = self.games[row]
         lines = [
             f"名称：{game.name}", f"标识：{game.id}", f"脚本路径：{game.path}",
             f"启动文件：{game.launch_file or '自动识别'}", f"启动参数：{game.launch_args or '-'}",
             f"启动宏：{game.launch_macro or '无'}",
+            f"结束宏：{getattr(game, 'stop_macro', '') or '无'}",
             f"默认任务：{game.default_task}", f"任务：{', '.join(game.task_profiles) or '-'}",
             f"分组：{game.concurrent_group}", f"版本：{self.version_status.get(game.id, '-')}",
             f"运行状态：{self.runtime_status.get(game.id, game.display_status())}",
-            f"前置启动：{game.pre_launch or '-'}", f"进程名：{', '.join(game.game_process_names) or '-'}",
-            f"更新仓库：{game.github_repo or '-'}", f"启动类型：{game.start_type}",
+            f"前置启动：{game.pre_launch or '-'}",
+            f"MuMu 前置：{getattr(game, 'mumu_pre_launch', '') or '-'}",
+            f"结束前置启动：{getattr(game, 'stop_pre_launch', '') or '-'}",
+            f"结束后保留前置软件：{'是' if getattr(game, 'keep_pre_launch_after', False) else '否'}",
+            f"进程名：{', '.join(game.game_process_names) or '-'}",
+            f"更新仓库：{game.github_repo or '-'}",
+            f"运行时：{(getattr(game, 'runtime_spec', {}) or {}).get('kind', '-') if isinstance(getattr(game, 'runtime_spec', {}), dict) else '-'}",
+            f"任务模式：{getattr(game, 'task_mode', '') or '-'}",
+            f"启动提示：{'；'.join(getattr(game, 'adapter_warnings', []) or []) or '-'}",
         ]
+        timeout_override = getattr(game, "timeout_minutes", None)
+        lines.insert(8, f"脚本超时：{timeout_override} 分钟" if timeout_override else "脚本超时：跟随全局")
         self.game_detail.setPlainText("\n".join(lines))
+        self._refresh_code_panel(game.id)
 
-    def show_game_config_help(self) -> None:
-        QMessageBox.information(
-            self,
-            "游戏详情配置说明",
-            "名称：游戏在总控台中的显示名称。\n"
-            "脚本路径：自动化项目或启动器所在目录。\n"
-            "启动类型：auto 自动识别、gui 图形界面、batch 批处理。\n"
-            "启动文件：指定启动脚本；留空时自动识别。\n"
-            "启动参数：启动脚本需要的命令行参数。\n"
-            "默认任务 / 任务配置：启动时使用的任务名称及其参数。\n"
-            "并发分组：决定哪些游戏可以并行运行；“独立”表示该组内互斥。\n"
-            "前置启动命令：启动游戏前执行的命令。\n"
-            "批次分组：用于批量启动时的自定义批次标记。\n"
-            "游戏进程名：完成后关闭游戏时需要结束的进程名。\n"
-            "更新排除项：检查更新时忽略的文件或目录。\n"
-            "启用 / 仅追踪动态 / 完成后关闭 / 独占运行：分别控制是否参与调度、是否只同步动态、任务完成后的进程处理及全局互斥。",
-        )
+    def _refresh_code_panel(self, game_id: str) -> None:
+        """Render only local code state; network work is always explicit/background."""
+        try:
+            from bili_code_service import BiliCodeService
+            service = BiliCodeService(self.base_dir)
+            service.reconcile_games()
+            records = service.records(game_id, include_expired=True)
+            status = service.get_game_status(game_id)
+        except Exception as exc:
+            self.code_table.setRowCount(0)
+            self.code_status_label.setText("兑换码：本地状态读取失败")
+            self.log_view.appendPlainText(f"兑换码：读取本地状态失败：{str(exc)[:160]}")
+            return
+        official = service._module_config().get("games", {}).get(game_id, {}).get("official_uid")
+        prefix = "已配置官方账号" if official else "未配置官方账号，当前使用 B 站全站搜索"
+        state = status.get("status", "未扫描")
+        last = status.get("last_success_at") or "-"
+        self.code_status_label.setText(f"兑换码：{state} ｜ {prefix} ｜ 上次成功：{last}")
+        self.code_table.setRowCount(len(records))
+        for row, record in enumerate(records):
+            first_evidence = record.evidence[0] if record.evidence else None
+            source = (first_evidence.author_name if first_evidence else "未知来源") or "未知来源"
+            source_url = first_evidence.source_url if first_evidence else ""
+            expiry = record.expires_at.strftime("%Y-%m-%d %H:%M") if record.expires_at else "未注明"
+            status_text = {"candidate": "待验证", "confirmed": "已确认", "invalid": "已作废", "expired": "已过期"}.get(record.status, record.status)
+            copied = bool(record.copied_at)
+            for column, value in (
+                (0, record.code),
+                (2, status_text),
+                (3, expiry),
+                (4, source),
+                (5, f"{record.confidence:.0%}"),
+            ):
+                item = QTableWidgetItem(str(value))
+                if copied:
+                    item.setForeground(QColor("gray"))
+                self.code_table.setItem(row, column, item)
+            action = QWidget(self.code_table)
+            action_layout = QHBoxLayout(action)
+            action_layout.setContentsMargins(2, 0, 2, 0)
+            copy_button = PushButton("已复制" if copied else "一键复制", action)
+            copy_button.setEnabled(not copied)
+            copy_button.clicked.connect(lambda _checked=False, rid=record.record_id: self.copy_redemption_code(rid))
+            reset_button = PushButton("恢复", action)
+            reset_button.setVisible(copied)
+            reset_button.clicked.connect(lambda _checked=False, rid=record.record_id: self.reset_redemption_code(rid))
+            action_layout.addWidget(copy_button)
+            action_layout.addWidget(reset_button)
+            self.code_table.setCellWidget(row, 1, action)
 
     @safe_slot
-    def edit_selected_game(self) -> None:
+    def scan_selected_codes(self) -> None:
         game = self._selected_game()
         if game is None:
             self._info("请选择游戏", "请先从游戏库选择一项")
             return
-        if QMessageBox.question(self, "确认编辑", f"即将修改“{game.name}”的启动和调度配置。是否继续？") != QMessageBox.StandardButton.Yes:
+        if not self.code_scan_button.isEnabled():
             return
+        self.code_scan_button.setEnabled(False)
+        self.code_status_label.setText("兑换码：正在后台扫描…")
+        threading.Thread(target=self._scan_codes_worker, args=(game.id,), daemon=True, name="code-discovery").start()
+
+    def _scan_codes_worker(self, game_id: str) -> None:
+        try:
+            from bili_code_service import BiliCodeService
+            service = BiliCodeService(self.base_dir)
+            records = asyncio.run(service.scan_game(game_id, force=True))
+            status = service.get_game_status(game_id)
+            state = str(status.get("status", "success"))
+            if state in {"failed", "partial"}:
+                reason = str(status.get("error_message", "未提供具体原因")).strip()
+                message = f"{game_id} 扫描{state}：{reason}；当前保留 {len(records)} 条兑换码"
+            else:
+                message = f"{game_id} 扫描完成：发现 {len(records)} 条兑换码"
+        except Exception as exc:
+            message = "扫描失败：" + str(exc)[:160]
+        self.code_scan_finished.emit(game_id, message)
+
+    def sync_codes_background(self) -> None:
+        if self._code_syncing:
+            return
+        self._code_syncing = True
+        threading.Thread(target=self._sync_codes_worker, daemon=True, name="code-sync").start()
+
+    def _sync_codes_worker(self) -> None:
+        try:
+            from bili_code_service import BiliCodeService
+            service = BiliCodeService(self.base_dir)
+            result = asyncio.run(service.scan_all(force=False))
+            failures: list[str] = []
+            for game_id in result:
+                status = service.get_game_status(game_id) or service.last_status.get(game_id, {})
+                state = str(status.get("status", "success"))
+                if state in {"failed", "partial"}:
+                    reason = str(status.get("error_message", "未提供具体原因")).strip()
+                    failures.append(f"{game_id} {state}：{reason}")
+            message = f"后台兑换码同步完成：处理 {len(result)} 个游戏"
+            if failures:
+                message += "；失败/部分失败：" + " | ".join(failures[:8])
+        except Exception as exc:
+            message = "后台兑换码同步失败：" + str(exc)[:160]
+        self.code_sync_finished.emit(message)
+
+    def _on_code_sync_finished(self, message: str) -> None:
+        self._code_syncing = False
+        game = self._selected_game()
+        if game:
+            self._refresh_code_panel(game.id)
+        self.log_view.appendPlainText("兑换码：" + message)
+
+    def _on_code_scan_finished(self, game_id: str, message: str) -> None:
+        self.code_scan_button.setEnabled(True)
+        self._refresh_code_panel(game_id)
+        self.log_view.appendPlainText("兑换码：" + message)
+        self._info("兑换码扫描", message)
+
+    def copy_redemption_code(self, record_id: str) -> None:
+        try:
+            from bili_code_service import BiliCodeService
+            service = BiliCodeService(self.base_dir)
+            record = next((item for item in service.records(include_expired=True, include_low_confidence=True) if item.record_id == record_id), None)
+            if record is None:
+                return
+            clipboard = QApplication.clipboard()
+            clipboard.setText(record.code)
+            if clipboard.text() != record.code:
+                self._info("复制失败", "剪贴板未确认写入，兑换码仍保持可复制状态")
+                return
+            service.set_copied(record_id, True)
+            self._refresh_code_panel(record.game_id)
+        except Exception as exc:
+            self._info("复制失败", str(exc))
+
+    def reset_redemption_code(self, record_id: str) -> None:
+        try:
+            from bili_code_service import BiliCodeService
+            service = BiliCodeService(self.base_dir)
+            if service.set_copied(record_id, False):
+                game = self._selected_game()
+                if game:
+                    self._refresh_code_panel(game.id)
+        except Exception as exc:
+            self._info("恢复失败", str(exc))
+
+    @safe_slot
+    def clear_copied_redemption_codes(self) -> None:
+        game = self._selected_game()
+        if game is None:
+            self._info("请选择游戏", "请先从游戏库选择一项")
+            return
+        try:
+            from bili_code_service import BiliCodeService
+            count = BiliCodeService(self.base_dir).exclude_copied(game.id)
+            self._refresh_code_panel(game.id)
+            self._info("兑换码已清除", f"已隐藏 {count} 条复制过的兑换码")
+        except Exception as exc:
+            self._info("清除失败", str(exc))
+
+    @staticmethod
+    def _browse_start_directory(value: str) -> str:
+        """Resolve a usable directory for a relative or stale path field."""
+        raw = str(value or "").strip().strip('"')
+        if not raw or any(token in raw for token in (" control ", " launch", " shutdown", " python ")):
+            return str(Path.cwd())
+        candidate = Path(os.path.expandvars(os.path.expanduser(raw)))
+        if candidate.is_file():
+            candidate = candidate.parent
+        elif not candidate.exists() and candidate.suffix:
+            candidate = candidate.parent
+        if not candidate.exists() or not candidate.is_dir():
+            candidate = Path.cwd()
+        return str(candidate)
+
+    @staticmethod
+    def _pick_directory(parent, current: str) -> str:
+        picker = QFileDialog(parent, "选择脚本目录", MainWindow._browse_start_directory(current))
+        picker.setFileMode(QFileDialog.FileMode.Directory)
+        picker.setOption(QFileDialog.Option.ShowDirsOnly, True)
+        return picker.selectedFiles()[0] if picker.exec() and picker.selectedFiles() else ""
+
+    @staticmethod
+    def _pick_file(parent, current: str) -> str:
+        picker = QFileDialog(parent, "选择文件", MainWindow._browse_start_directory(current))
+        picker.setFileMode(QFileDialog.FileMode.ExistingFile)
+        return picker.selectedFiles()[0] if picker.exec() and picker.selectedFiles() else ""
+
+    def _edit_selected_game_simplified(self, game) -> None:
+        """Edit the small user-facing set of game options first.
+
+        Adapter/runtime fields remain available under the collapsed advanced
+        section so imported projects can still be repaired without making the
+        normal edit flow look like a raw games.json editor.
+        """
         dialog = QDialog(self)
         dialog.setWindowTitle(f"编辑游戏：{game.name}")
-        form = QFormLayout(dialog)
+        dialog.resize(760, 680)
+        outer = QVBoxLayout(dialog)
+        scroll = QScrollArea(dialog)
+        scroll.setWidgetResizable(True)
+        content = QWidget(scroll)
+        content_layout = QVBoxLayout(content)
+        form = QFormLayout()
+        content_layout.addLayout(form)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
         fields = {}
-        for key, label, value in (
-            ("name", "名称", game.name),
-            ("path", "脚本路径", game.path),
-            ("start_type", "启动类型（auto/gui/batch）", game.start_type),
-            ("launch_file", "启动文件", game.launch_file),
-            ("launch_args", "启动参数", game.launch_args),
-            ("default_task", "默认任务", game.default_task),
-            ("task_profiles", "任务配置 JSON", json.dumps(game.task_profiles, ensure_ascii=False)),
-            ("pre_launch", "前置启动命令", game.pre_launch),
-            ("launch_macro", "启动宏路径（相对路径，可用录制按钮自动填）", game.launch_macro),
-            ("batch_group", "批次分组", game.batch_group),
-            ("github_repo", "GitHub 仓库（owner/repo）", game.github_repo),
-            ("game_process_names", "游戏进程名（逗号分隔）", ", ".join(game.game_process_names)),
-            ("update_exclude", "更新排除项（逗号分隔）", ", ".join(game.update_exclude)),
-        ):
-            if key in ("path", "launch_file", "pre_launch", "launch_macro"):
-                # 文件/目录路径字段：带浏览按钮的复合控件
-                container = QWidget(dialog)
-                layout = QHBoxLayout(container)
-                layout.setContentsMargins(0, 0, 0, 0)
-                edit = QLineEdit(str(value), container)
-                layout.addWidget(edit)
-                btn = QPushButton("浏览...", container)
-                if key == "path":
-                    btn.clicked.connect(lambda e=edit: e.setText(
-                        QFileDialog.getExistingDirectory(dialog, "选择脚本目录", e.text() or ".")))
-                else:
-                    btn.clicked.connect(lambda e=edit: e.setText(
-                        QFileDialog.getOpenFileName(dialog, "选择文件", e.text() or ".")[0]))
-                layout.addWidget(btn)
+        field_help = {
+            "name": "游戏库中的显示名称，仅影响界面和日志。",
+            "path": "脚本或项目所在文件夹，不是模拟器内的 APK 路径。",
+            "launch_file": "实际启动入口。Maa 项目这里填写宿主程序；自动识别错误时直接修改此项。留空可自动扫描。",
+            "launch_args": "传给启动入口的参数；没有参数时留空。",
+            "default_task": "未指定任务时使用的任务名；纯宏项目可以留空。",
+            "pre_launch": "启动脚本前执行的程序或命令，例如 MuMu、游戏平台或代理。",
+        }
+
+        def add_line(key: str, label: str, value: object, browse: str = ""):
+            edit = QLineEdit(str(value or ""), content)
+            description = field_help.get(key, "")
+            if description:
+                edit.setToolTip(description)
+            label_widget = QLabel(label, content)
+            if description:
+                label_widget.setToolTip(description)
+            if not browse:
                 fields[key] = edit
-                form.addRow(label, container)
+                form.addRow(label_widget, edit)
+                return edit
+            container = QWidget(content)
+            layout = QHBoxLayout(container)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(edit, 1)
+            browse_button = QPushButton("浏览…", container)
+            if browse == "directory":
+                browse_button.clicked.connect(
+                    lambda _checked=False, e=edit: (
+                        e.setText(selected)
+                        if (selected := self._pick_directory(dialog, e.text()))
+                        else None
+                    )
+                )
             else:
-                fields[key] = QLineEdit(str(value), dialog)
-                form.addRow(label, fields[key])
-        group_values = ["mumu模拟器（并行）", "mumu模拟器（独立）", "客户端（并行）", "客户端（独立）"]
-        group_combo = NoWheelComboBox(dialog)
-        group_combo.addItems(group_values)
+                browse_button.clicked.connect(
+                    lambda _checked=False, e=edit: (
+                        e.setText(selected)
+                        if (selected := self._pick_file(dialog, e.text()))
+                        else None
+                    )
+                )
+            layout.addWidget(browse_button)
+            fields[key] = edit
+            form.addRow(label_widget, container)
+            return edit
+
+        add_line("name", "名称", game.name)
+        add_line("path", "项目路径", game.path, "directory")
+        add_line("launch_file", "启动入口", game.launch_file, "file")
+        add_line("launch_args", "启动参数", game.launch_args)
+        add_line("default_task", "默认任务", game.default_task)
+        add_line("pre_launch", "启动前置软件", game.pre_launch, "file")
+
+        enabled = QCheckBox("启用此游戏", content)
+        enabled.setChecked(bool(game.enabled))
+        enabled.setToolTip("关闭后不参加自动调度，但不会删除配置。")
+        form.addRow(enabled)
+        close_after = QCheckBox("完成后关闭游戏进程", content)
+        close_after.setChecked(bool(game.close_game_after))
+        close_after.setToolTip("任务完成、失败、超时或手动停止后，按进程名清理游戏进程。")
+        form.addRow(close_after)
+        keep_pre_launch = QCheckBox("结束后保留前置软件", content)
+        keep_pre_launch.setChecked(bool(getattr(game, "keep_pre_launch_after", False)))
+        keep_pre_launch.setToolTip("跳过结束前置命令，并保留已启动的 MuMu 实例或前置软件。")
+        form.addRow(keep_pre_launch)
+        proxy_enabled = QCheckBox("启用全局代理命令", content)
+        proxy_enabled.setChecked(bool(getattr(game, "proxy_enabled", False)))
+        proxy_enabled.setToolTip("使用“设置 → 代理设置”中的全局启动/关闭命令；仅控制本游戏任务期间的代理生命周期。")
+        form.addRow(proxy_enabled)
+
+        game_timeout = QSpinBox(content)
+        game_timeout.setRange(0, 1440)
+        game_timeout.setSuffix(" 分钟")
+        game_timeout.setSpecialValueText("跟随全局")
+        game_timeout.setValue(max(0, min(1440, int(getattr(game, "timeout_minutes", 0) or 0))))
+        timeout_label = QLabel("脚本超时", content)
+        timeout_label.setToolTip("单个任务允许运行的最长时间；设为 0 表示跟随设置页中的全局超时。")
+        game_timeout.setToolTip(timeout_label.toolTip())
+        form.addRow(timeout_label, game_timeout)
+
+        mumu_container = QWidget(content)
+        mumu_layout = QHBoxLayout(mumu_container)
+        mumu_layout.setContentsMargins(0, 0, 0, 0)
+        mumu_value = QLineEdit(str(getattr(game, "mumu_pre_launch", "") or ""), mumu_container)
+        mumu_value.setReadOnly(True)
+        mumu_value.setPlaceholderText("未配置，点击右侧自动识别")
+        mumu_value.setToolTip("自动生成 MuMu 启动命令。请先打开目标 MuMu 实例，再点击右侧按钮。")
+        mumu_layout.addWidget(mumu_value, 1)
+        mumu_button = QPushButton("自动识别当前 MuMu 实例", mumu_container)
+        mumu_button.setToolTip("扫描 MuMu 安装和实例；默认选择正在运行的实例，多实例时可手动选择。")
+        mumu_button.clicked.connect(
+            lambda: self._offer_mumu_config(
+                game.id, game.name, lambda command: mumu_value.setText(command)
+            )
+        )
+        mumu_layout.addWidget(mumu_button)
+        mumu_label = QLabel("MuMu 前置", content)
+        mumu_label.setToolTip("MuMu 前置由项目自动识别和生成，不建议手动编辑。")
+        form.addRow(mumu_label, mumu_container)
+
+        advanced_toggle = QPushButton("显示高级设置", content)
+        advanced_toggle.setCheckable(True)
+        advanced_toggle.setChecked(False)
+        form.addRow(advanced_toggle)
+        advanced_panel = QWidget(content)
+        advanced_form = QFormLayout(advanced_panel)
+        advanced_panel.setVisible(False)
+        form.addRow(advanced_panel)
+
+        def add_advanced_line(key: str, label: str, value: object):
+            edit = QLineEdit(str(value or ""), advanced_panel)
+            description = {
+                "task_profiles": "任务名到启动参数的 JSON 映射；普通项目没有特殊任务时留空。",
+                "stop_pre_launch": "结束阶段需要唤起或操作的前置程序命令；GUI 前置通常配合结束宏使用。",
+                "launch_macro": "启动宏相对项目根目录的路径，用于点击平台、登录或进入游戏。",
+                "github_repo": "用于检查和更新脚本的 GitHub 仓库，格式为 owner/repo。",
+                "game_process_names": "任务结束时允许清理的进程名，多个名称用逗号分隔。",
+                "update_exclude": "更新时保留不覆盖的文件或目录，多个项目用逗号分隔。",
+                "stop_macro": "结束宏相对项目根目录的路径，用于通过 GUI 关闭平台或代理。",
+            }.get(key, "")
+            if description:
+                edit.setToolTip(description)
+            label_widget = QLabel(label, advanced_panel)
+            if description:
+                label_widget.setToolTip(description)
+            fields[key] = edit
+            advanced_form.addRow(label_widget, edit)
+            return edit
+
+        add_advanced_line("task_profiles", "任务配置 JSON", json.dumps(game.task_profiles, ensure_ascii=False))
+        add_advanced_line("stop_pre_launch", "结束前置软件命令", getattr(game, "stop_pre_launch", ""))
+        add_advanced_line("launch_macro", "启动宏路径", game.launch_macro)
+        add_advanced_line("github_repo", "GitHub 仓库", game.github_repo)
+        add_advanced_line("game_process_names", "清理进程名（逗号分隔）", ",".join(game.game_process_names))
+        add_advanced_line("update_exclude", "更新排除项（逗号分隔）", ",".join(game.update_exclude))
+        stop_macro = add_advanced_line("stop_macro", "结束宏路径", getattr(game, "stop_macro", ""))
+
+        group_combo = NoWheelComboBox(advanced_panel)
+        group_combo.addItems(GAME_GROUP_OPTIONS)
         group_combo.setCurrentText(game.concurrent_group)
-        form.insertRow(7, "并发分组", group_combo)
-        enabled = QCheckBox("启用此游戏", dialog); enabled.setChecked(game.enabled); form.addRow(enabled)
-        tracking = QCheckBox("仅追踪动态", dialog); tracking.setChecked(game.tracking_only); form.addRow(tracking)
-        close_after = QCheckBox("完成后关闭游戏进程", dialog); close_after.setChecked(game.close_game_after); form.addRow(close_after)
-        exclusive = QCheckBox("独占运行", dialog); exclusive.setChecked(game.exclusive); form.addRow(exclusive)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, dialog)
-        buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); form.addRow(buttons)
+        group_label = QLabel("并发分组", advanced_panel)
+        group_label.setToolTip("控制同一平台或模拟器实例之间的调度关系；不确定时保持自动配置的分组。")
+        group_combo.setToolTip(group_label.toolTip())
+        advanced_form.addRow(group_label, group_combo)
+        tracking = QCheckBox("仅追踪动态", advanced_panel)
+        tracking.setChecked(bool(game.tracking_only))
+        tracking.setToolTip("只检查更新和日历，不启动脚本或宏。")
+        advanced_form.addRow(tracking)
+
+        def toggle_advanced(checked: bool) -> None:
+            advanced_panel.setVisible(checked)
+            advanced_toggle.setText("隐藏高级设置" if checked else "显示高级设置")
+
+        advanced_toggle.toggled.connect(toggle_advanced)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
+            dialog,
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        outer.addWidget(buttons)
+
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         try:
@@ -1005,18 +1961,38 @@ class MainWindow(FluentWindow):
         except (ValueError, json.JSONDecodeError) as exc:
             self._info("任务配置无效", str(exc))
             return
-        changes = {key: field.text().strip() for key, field in fields.items() if key not in {"task_profiles", "game_process_names", "update_exclude"}}
+
+        changes = {
+            key: field.text().strip()
+            for key, field in fields.items()
+            if key not in {"task_profiles", "game_process_names", "update_exclude"}
+        }
         changes.update({
-            "concurrent_group": group_combo.currentText(),
             "task_profiles": profiles,
             "game_process_names": [item.strip() for item in fields["game_process_names"].text().split(",") if item.strip()],
             "update_exclude": [item.strip() for item in fields["update_exclude"].text().split(",") if item.strip()],
-            "enabled": enabled.isChecked(), "tracking_only": tracking.isChecked(),
-            "close_game_after": close_after.isChecked(), "exclusive": exclusive.isChecked(),
+            "timeout_minutes": game_timeout.value() or None,
+            "enabled": enabled.isChecked(),
+            "close_game_after": close_after.isChecked(),
+            "keep_pre_launch_after": keep_pre_launch.isChecked(),
+            "concurrent_group": group_combo.currentText(),
+            "tracking_only": tracking.isChecked(),
+            "proxy_enabled": proxy_enabled.isChecked(),
+            "mumu_pre_launch": mumu_value.text().strip(),
+            "stop_macro": stop_macro.text().strip(),
         })
         self.library.update_game(game.id, changes)
         self.reload_data()
 
+    @safe_slot
+    def edit_selected_game(self) -> None:
+        game = self._selected_game()
+        if game is not None:
+            self._edit_selected_game_simplified(game)
+            return
+        if game is None:
+            self._info("请选择游戏", "请先从游戏库选择一项")
+            return
     @safe_slot
     def move_selected_game(self, direction: int) -> None:
         game = self._selected_game()
@@ -1089,6 +2065,33 @@ class MainWindow(FluentWindow):
         self.log_view.appendPlainText(f"更新：{message}")
         self._info("更新完成" if ok else "更新失败", message)
 
+    def _show_script_import_advice(
+        self,
+        title: str,
+        summary: str,
+        folder: Path,
+        probe,
+    ) -> None:
+        """Show the script/scheduler integration checklist after import."""
+        advice = script_adapters.project_integration_advice(folder, probe)
+        if not advice:
+            self._info(title, summary)
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(title)
+        box.setText(summary)
+        box.setInformativeText(
+            "导入完成，但运行前请在脚本/宿主中确认：\n"
+            + "\n".join(f"• {item}" for item in advice)
+            + "\n\n控制台不会直接改写第三方脚本配置；这些提示也已保存到游戏详情。"
+        )
+        open_button = box.addButton("打开脚本目录", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("稍后处理", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() is open_button:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
     @safe_slot
     def scan_local_scripts(self) -> None:
         candidates = self.discovery.discover_scripts()
@@ -1111,12 +2114,21 @@ class MainWindow(FluentWindow):
             game_id = f"{base_id}-{suffix}"
             suffix += 1
         folder = Path(candidate.path)
-        launch_file = candidate.detail or ("MFAAvalonia.exe" if candidate.kind == "MaaFramework" else "main.py" if candidate.kind == "python-script" else next((item.name for item in folder.glob("*.bat")), ""))
-        config["games"].append({"id": game_id, "name": candidate.name, "path": candidate.path, "start_type": "gui" if candidate.kind == "MaaFramework" else "auto", "launch_file": launch_file, "launch_args": "", "task_profiles": {"daily": ""}, "default_task": "daily", "daily_order": len(config["games"]) + 1, "enabled": True, "tracking_only": False, "close_game_after": False, "game_process_names": [], "concurrent_group": "客户端（并行）", "pre_launch": "", "exclusive": False, "github_repo": "", "update_exclude": [], "batch_group": ""})
+        probe = script_adapters.probe_project(folder)
+        integration_advice = script_adapters.project_integration_advice(folder, probe)
+        adapter_warnings = list(dict.fromkeys([*probe.warnings, *integration_advice]))
+        launch_file = candidate.detail or probe.host_entrypoint or probe.entrypoint
+        profiles = probe.task_profiles or ({"daily": ""} if probe.task_mode == "gui" else {})
+        config["games"].append({"id": game_id, "name": candidate.name, "path": candidate.path, "start_type": "gui" if candidate.kind == "MaaFramework" else "auto", "launch_file": launch_file, "launch_args": "", "task_profiles": profiles, "default_task": probe.default_task, "daily_order": len(config["games"]) + 1, "enabled": True, "tracking_only": False, "close_game_after": False, "game_process_names": probe.game_process_names, "concurrent_group": "客户端（并行）", "pre_launch": "", "exclusive": False, "github_repo": "", "update_exclude": [], "batch_group": "", "adapter_id": probe.adapter_id, "package_kind": probe.package_kind, "host_entrypoint": probe.host_entrypoint, "interface_path": probe.interface_path, "task_mode": probe.task_mode, "runtime_spec": probe.runtime.to_dict(), "dependency_policy": probe.dependency_policy, "adapter_warnings": adapter_warnings})
         report = self.service.save_all(config)
         if report.is_healthy:
             self.reload_data()
-            self._info("导入完成", "已生成推荐默认配置；没有现成任务时可录制自定义宏。")
+            self._show_script_import_advice(
+                "导入完成",
+                "已生成推荐默认配置；没有现成任务时可录制自定义宏。",
+                folder,
+                probe,
+            )
         else:
             self._info("导入失败", "；".join(issue.message for issue in report.issues))
 
@@ -1193,12 +2205,21 @@ class MainWindow(FluentWindow):
             game_id = f"{base_id}-{suffix}"
             suffix += 1
         folder = Path(candidate.path)
-        launch_file = candidate.detail or ("MFAAvalonia.exe" if candidate.kind == "MaaFramework" else "main.py" if candidate.kind == "python-script" else next((item.name for item in folder.glob("*.bat")), ""))
-        config["games"].append({"id": game_id, "name": candidate.name, "path": candidate.path, "start_type": "gui" if candidate.kind == "MaaFramework" else "auto", "launch_file": launch_file, "launch_args": "", "task_profiles": {"daily": ""}, "default_task": "daily", "daily_order": len(config["games"]) + 1, "enabled": True, "tracking_only": False, "close_game_after": False, "game_process_names": [], "concurrent_group": "客户端（并行）", "pre_launch": "", "exclusive": False, "github_repo": "", "update_exclude": [], "batch_group": ""})
+        probe = script_adapters.probe_project(folder)
+        integration_advice = script_adapters.project_integration_advice(folder, probe)
+        adapter_warnings = list(dict.fromkeys([*probe.warnings, *integration_advice]))
+        launch_file = candidate.detail or probe.host_entrypoint or probe.entrypoint
+        profiles = probe.task_profiles or ({"daily": ""} if probe.task_mode == "gui" else {})
+        config["games"].append({"id": game_id, "name": candidate.name, "path": candidate.path, "start_type": "gui" if candidate.kind == "MaaFramework" else "auto", "launch_file": launch_file, "launch_args": "", "task_profiles": profiles, "default_task": probe.default_task, "daily_order": len(config["games"]) + 1, "enabled": True, "tracking_only": False, "close_game_after": False, "game_process_names": probe.game_process_names, "concurrent_group": "客户端（并行）", "pre_launch": "", "exclusive": False, "github_repo": "", "update_exclude": [], "batch_group": "", "adapter_id": probe.adapter_id, "package_kind": probe.package_kind, "host_entrypoint": probe.host_entrypoint, "interface_path": probe.interface_path, "task_mode": probe.task_mode, "runtime_spec": probe.runtime.to_dict(), "dependency_policy": probe.dependency_policy, "adapter_warnings": adapter_warnings})
         report = self.service.save_all(config)
         if report.is_healthy:
             self.reload_data()
-            self._info("外部脚本已导入", "已保留原目录引用；脚本不会被复制到 auto_mobilegame")
+            self._show_script_import_advice(
+                "外部脚本已导入",
+                "已保留原目录引用；脚本不会被复制到 auto_mobilegame。",
+                folder,
+                probe,
+            )
         else:
             self._info("导入失败", "；".join(issue.message for issue in report.issues))
 
@@ -1285,17 +2306,54 @@ class MainWindow(FluentWindow):
         name, accepted = QInputDialog.getText(self, "仅追踪 B 站动态", "游戏名称：")
         if not accepted or not name.strip():
             return
-        uid, accepted = QInputDialog.getText(self, "仅追踪 B 站动态", "B 站官方账号 UID：")
-        if not accepted or not uid.strip().isdigit():
-            self._info("UID 无效", "请输入 B 站主页地址中的纯数字 UID。")
-            return
-        game_id = self._add_game_entry(name.strip(), "", tracking_only=True)
+        name = name.strip()
+
+        # 开线程自动搜索 B站 官号 UID，结果通过 signal 回主线程
+        self.log_view.appendPlainText(f"🔍 正在搜索「{name}」的 B站 官号…")
+
+        def _search_thread(n: str, sig: Signal):
+            from bili_tracker import discover_official_account_sync
+            result = discover_official_account_sync(n)
+            sig.emit(n, result)
+
+        threading.Thread(
+            target=_search_thread, args=(name, self.tracking_search_finished),
+            daemon=True,
+        ).start()
+
+    @safe_slot
+    def _on_tracking_search_result(self, name: str, result: object) -> None:
+        """自动搜索完成后的回调（通过 signal 调度到主线程执行）。"""
+        uid_str = ""
+        if result is not None:
+            try:
+                uid, uname = result
+                uid_str = str(uid)
+                self.log_view.appendPlainText(f"✅ 自动发现「{name}」→ {uname} (UID={uid})")
+            except (TypeError, ValueError):
+                pass
+        if not uid_str:
+            self.log_view.appendPlainText(f"⚠️ 未自动找到「{name}」的 B站 官号，请手动输入 UID")
+
+        # 如果自动发现没找到，弹窗让用户手动输入
+        if not uid_str:
+            uid, accepted = QInputDialog.getText(self, "仅追踪 B 站动态",
+                "未自动找到官号，请手动输入 B站 UID：\n（space.bilibili.com/ 后面的数字）")
+            if not accepted or not uid.strip().isdigit():
+                self._info("UID 无效", "请输入纯数字 UID。取消添加。")
+                return
+            uid_str = uid.strip()
+
+        game_id = self._add_game_entry(name, "", tracking_only=True)
         config = self.service.load_all()
-        config["bili"].setdefault("games", {})[game_id] = {"uid": int(uid), "name": name.strip()}
+        config["bili"].setdefault("games", {})[game_id] = {"uid": int(uid_str), "name": name}
         report = self.service.save_all(config)
         if report.is_healthy:
             self.reload_data()
-            self._info("追踪已添加", "请到“更新日历”点击“后台刷新”获取最新动态。")
+            self._info("追踪已添加",
+                f"「{name}」(UID={uid_str})" + (
+                    " 已添加到更新日历。\n请点击「后台刷新」获取最新动态。" if uid_str else ""
+                ))
 
     def _add_game_entry(self, name: str, folder: str, tracking_only: bool) -> str:
         config = self.service.load_all()
@@ -1313,7 +2371,7 @@ class MainWindow(FluentWindow):
         self.reload_data()
         return game_id
 
-    def _offer_mumu_config(self, game_id: str, game_name: str) -> None:
+    def _offer_mumu_config(self, game_id: str, game_name: str, on_configured=None) -> None:
         """检测 MuMu 模拟器，如果找到则询问用户是否自动配置。
 
         在添加游戏后自动调用，检测成功时弹出实例选择对话框。
@@ -1330,13 +2388,19 @@ class MainWindow(FluentWindow):
 
             # 用 QTimer 把弹窗调度到主线程（避免 Qt 线程安全问题）
             from PySide6.QtCore import QTimer
-            QTimer.singleShot(0, lambda: self._show_mumu_dialog(game_id, game_name, install, instances))
+            QTimer.singleShot(
+                0,
+                lambda: self._show_mumu_dialog(
+                    game_id, game_name, install, instances, on_configured
+                ),
+            )
 
         threading.Thread(target=_detect, daemon=True).start()
 
     def _show_mumu_dialog(self, game_id: str, game_name: str,
                           install: mumu_detector.MuMuInstallation,
-                          instances: list[mumu_detector.MuMuVMInstance]) -> None:
+                          instances: list[mumu_detector.MuMuVMInstance],
+                          on_configured=None) -> None:
         """显示 MuMu 配置确认对话框（在主线程运行）。"""
         from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton, QMessageBox
 
@@ -1381,12 +2445,14 @@ class MainWindow(FluentWindow):
             config = self.service.load_all()
             for game in config.get("games", []):
                 if game.get("id") == game_id:
-                    game["pre_launch"] = cmd
+                    game["mumu_pre_launch"] = cmd
                     game["concurrent_group"] = "mumu模拟器（并行）"
                     break
             report = self.service.save_all(config)
             if report.is_healthy:
                 self.reload_data()
+                if on_configured is not None:
+                    on_configured(cmd)
                 QMessageBox.information(dialog, "配置完成",
                     f"已自动配置：\n\n"
                     f"启动命令: {cmd}\n"
@@ -1419,23 +2485,167 @@ class MainWindow(FluentWindow):
         except Exception as exc:
             self._info("无法打开配置目录", str(exc))
 
+    def _populate_ai_models(self, provider: str, selected_model: str = "") -> None:
+        """Refresh the model dropdown from the selected provider preset."""
+        preset = AI_PROVIDER_PRESETS.get(provider, {})
+        models = list(preset.get("models", []))
+        if not models:
+            fallback = str(preset.get("model", selected_model or ""))
+            models = [fallback] if fallback else [selected_model]
+        self.ai_model_input.blockSignals(True)
+        self.ai_model_input.clear()
+        self.ai_model_input.addItems(models)
+        index = self.ai_model_input.findText(selected_model) if selected_model else -1
+        self.ai_model_input.setCurrentIndex(index if index >= 0 else 0)
+        self.ai_model_input.blockSignals(False)
+
+    def _on_ai_provider_changed(self, provider: str) -> None:
+        self._populate_ai_models(provider.strip().lower())
+
+    def _apply_theme(self, mode: str) -> None:
+        from qfluentwidgets import Theme, setTheme
+
+        setTheme(Theme.LIGHT if mode == "浅色" else Theme.DARK)
+        app = QApplication.instance()
+        if app is None:
+            return
+
+        light = mode == "浅色"
+        colors = {
+            "window": "#eef2f6" if light else "#202126",
+            "base": "#ffffff" if light else "#292b32",
+            "alternate": "#f7f9fc" if light else "#25272d",
+            "text": "#20242a" if light else "#f1f3f5",
+            "muted": "#68707b" if light else "#b6bdc8",
+            "border": "#cfd8e3" if light else "#3a3d45",
+            "highlight": "#3794ff",
+        }
+        palette = QPalette(app.palette())
+        palette.setColor(QPalette.ColorRole.Window, QColor(colors["window"]))
+        palette.setColor(QPalette.ColorRole.Base, QColor(colors["base"]))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(colors["alternate"]))
+        palette.setColor(QPalette.ColorRole.Text, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.WindowText, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.Button, QColor(colors["base"]))
+        palette.setColor(QPalette.ColorRole.ButtonText, QColor(colors["text"]))
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(colors["muted"]))
+        palette.setColor(QPalette.ColorRole.Mid, QColor(colors["border"]))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(colors["highlight"]))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        app.setPalette(palette)
+        self.setPalette(palette)
+        # SectionCard uses CardWidget's custom paint path, so its light-theme
+        # surface and elevation need to be set explicitly instead of relying
+        # on a stylesheet background rule.
+        card_surface = QColor(colors["base"])
+        for card in self.findChildren(SectionCard):
+            card.setBackgroundColor(card_surface)
+            if light:
+                effect = card.graphicsEffect()
+                if not isinstance(effect, QGraphicsDropShadowEffect):
+                    effect = QGraphicsDropShadowEffect(card)
+                    card.setGraphicsEffect(effect)
+                effect.setBlurRadius(16)
+                effect.setOffset(0, 3)
+                effect.setColor(QColor(31, 41, 55, 38))
+            elif isinstance(card.graphicsEffect(), QGraphicsDropShadowEffect):
+                card.setGraphicsEffect(None)
+        # These are native Qt surfaces; Fluent widgets follow setTheme above.
+        # Keeping this selector list narrow avoids overriding Fluent button/card
+        # states while making editors and tables readable in either theme.
+        self.setStyleSheet(
+            f"""
+            FluentWindow, FluentWindowBase, MainWindow,
+            FluentTitleBar, NavigationInterface {{
+                background-color: {colors['window']};
+                color: {colors['text']};
+            }}
+            QScrollArea, QScrollArea > QWidget#qt_scrollarea_viewport {{
+                background-color: {colors['window']};
+                border: none;
+            }}
+            QPlainTextEdit, QTextEdit, QTextBrowser,
+            QTableWidget, QTableView,
+            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QDateEdit {{
+                background-color: {colors['base']};
+                color: {colors['text']};
+                border: 1px solid {colors['border']};
+                selection-background-color: {colors['highlight']};
+                selection-color: #ffffff;
+            }}
+            QHeaderView::section {{
+                background-color: {colors['alternate']};
+                color: {colors['text']};
+                border: 1px solid {colors['border']};
+            }}
+            """
+        )
+        if hasattr(self, "calendar_gantt"):
+            self.calendar_gantt.refresh_theme()
+        self.update()
+
+    def _on_theme_mode_changed(self, mode: str) -> None:
+        if self._theme_loading:
+            return
+        self._apply_theme(mode)
+        config = self.service.load_all()
+        config["state"]["theme_mode"] = "light" if mode == "浅色" else "dark"
+        self.service.save_all(config)
+
     def _load_scheduler_settings(self, scheduler: dict) -> None:
         self.timeout_input.setValue(int(scheduler.get("timeout_minutes", 10)))
         self.concurrent_input.setValue(int(scheduler.get("max_concurrent_scripts", 2)))
+        self.proxy_start_command_input.setText(str(scheduler.get("proxy_start_command", "") or ""))
+        self.proxy_stop_command_input.setText(str(scheduler.get("proxy_stop_command", "") or ""))
         self._set_schedule_time_controls(str(scheduler.get("schedule_time", "")))
         self.auto_start_check.setChecked(bool(scheduler.get("auto_start_all_checked", False)))
+        self.retry_failed_check.setChecked(bool(scheduler.get("retry_failed_on_next_auto_start", False)))
+        self.shutdown_after_schedule_check.setChecked(bool(scheduler.get("shutdown_after_schedule", False)))
+        self.mechrevo_power_mode_check.setChecked(bool(scheduler.get("mechrevo_power_mode_enabled", False)))
+        self.calendar_exclude_check.setChecked(bool(scheduler.get("calendar_exclude_scheduling", True)))
         self.notify_script_check.setChecked(bool(scheduler.get("notify_script_log", True)))
         self.notify_calendar_check.setChecked(bool(scheduler.get("notify_calendar", True)))
         self.ai_enabled_check.setChecked(bool(scheduler.get("ai_enabled", False)))
+        channels = scheduler.get("notification_channels", ["wecom"])
+        if isinstance(channels, str):
+            channels = [item.strip().lower() for item in channels.split(",") if item.strip()]
+        for channel, switch in self.notification_channel_checks.items():
+            switch.setChecked(channel in channels if isinstance(channels, list) else channel == "wecom")
+        provider = str(scheduler.get("ai_provider", "deepseek"))
+        provider_index = self.ai_provider_input.findText(provider)
+        self.ai_provider_input.setCurrentIndex(max(provider_index, 0))
         self.cpu_threshold_input.setValue(int(scheduler.get("cpu_threshold", 80)))
         self.ram_threshold_input.setValue(int(scheduler.get("ram_threshold_mb", 4096)))
         self.gpu_threshold_input.setValue(int(scheduler.get("gpu_threshold", 90)))
         self.load_interval_input.setValue(int(scheduler.get("load_check_interval_sec", 3)))
-        self.ai_model_input.setText(str(scheduler.get("ai_model", "deepseek-chat")))
+        self._populate_ai_models(provider if provider in AI_PROVIDER_PRESETS else "deepseek", str(scheduler.get("ai_model", "")))
         state = self.service.load_all()["state"]
+        theme_mode = "浅色" if state.get("theme_mode", "dark") == "light" else "深色"
+        self.theme_mode_combo.blockSignals(True)
+        self.theme_mode_combo.setCurrentText(theme_mode)
+        self.theme_mode_combo.blockSignals(False)
+        self._apply_theme(theme_mode)
+        self._theme_loading = False
         index = self.close_behavior_combo.findData(state.get("close_behavior", "tray"))
         self.close_behavior_combo.setCurrentIndex(max(index, 0))
         self.boot_start_check.setChecked(bool(state.get("boot_start", False)))
+        codes = self.service.load_all().get("bili_codes", {})
+        code_global = codes.get("global", {}) if isinstance(codes, dict) else {}
+        self.bili_codes_enabled.setChecked(bool(code_global.get("enabled", True)))
+        self.bili_codes_search_pages.setValue(int(code_global.get("search_page_limit", 1)))
+        self.bili_codes_comment_pages.setValue(int(code_global.get("comment_page_limit", 2)))
+        self.bili_codes_comment_posts.setValue(int(code_global.get("comment_post_limit", 5)))
+        self.bili_codes_interval.setValue(max(2000, int(code_global.get("request_interval_ms", 2000))))
+        guides = self.service.load_all().get("bili_guides", {})
+        guide_global = guides.get("global", {}) if isinstance(guides, dict) else {}
+        self.bili_guides_enabled.setChecked(bool(guide_global.get("enabled", True)))
+        self.bili_guides_frame_fallback.setChecked(bool(guide_global.get("video_frame_fallback", True)))
+        self.bili_guides_search_pages.setValue(int(guide_global.get("search_page_limit", 3)))
+        self.bili_guides_comment_pages.setValue(int(guide_global.get("comment_page_limit", 2)))
+        self.bili_guides_comment_posts.setValue(int(guide_global.get("comment_post_limit", 12)))
+        self.bili_guides_max_images.setValue(int(guide_global.get("max_image_results", 4)))
+        self.bili_guides_cache_max.setValue(int(guide_global.get("cache_max_mb", 512)))
+        self.bili_guides_cache_ttl.setValue(int(guide_global.get("cache_ttl_days", 30)))
 
     def _set_schedule_time_controls(self, schedule_time: str) -> None:
         hour = "08"
@@ -1457,19 +2667,55 @@ class MainWindow(FluentWindow):
         schedule_time = self._schedule_time_value()
         config = self.service.load_all()
         scheduler = config["scheduler"]
+        provider = self.ai_provider_input.currentText().strip().lower() or "deepseek"
+        provider_preset = AI_PROVIDER_PRESETS.get(provider, {})
         scheduler.update({
             "timeout_minutes": self.timeout_input.value(),
             "max_concurrent_scripts": self.concurrent_input.value(),
+            "proxy_start_command": self.proxy_start_command_input.text().strip(),
+            "proxy_stop_command": self.proxy_stop_command_input.text().strip(),
             "cpu_threshold": self.cpu_threshold_input.value(),
             "ram_threshold_mb": self.ram_threshold_input.value(),
             "gpu_threshold": self.gpu_threshold_input.value(),
             "load_check_interval_sec": self.load_interval_input.value(),
             "schedule_time": schedule_time,
             "auto_start_all_checked": self.auto_start_check.isChecked(),
+            "retry_failed_on_next_auto_start": self.retry_failed_check.isChecked(),
+            "shutdown_after_schedule": self.shutdown_after_schedule_check.isChecked(),
+            "mechrevo_power_mode_enabled": self.mechrevo_power_mode_check.isChecked(),
+            "calendar_exclude_scheduling": self.calendar_exclude_check.isChecked(),
             "notify_script_log": self.notify_script_check.isChecked(),
             "notify_calendar": self.notify_calendar_check.isChecked(),
+            "notification_channels": [
+                channel for channel, switch in self.notification_channel_checks.items()
+                if switch.isChecked()
+            ],
             "ai_enabled": self.ai_enabled_check.isChecked(),
-            "ai_model": self.ai_model_input.text().strip() or "deepseek-chat",
+            "ai_provider": provider,
+            # Keep endpoint selection internal; users only choose provider and model.
+            "ai_base_url": provider_preset.get("base_url", scheduler.get("ai_base_url", "")),
+            "ai_model": self.ai_model_input.currentText().strip() or provider_preset.get("model", "deepseek-chat"),
+        })
+        config["state"]["theme_mode"] = "light" if self.theme_mode_combo.currentText() == "浅色" else "dark"
+        config["bili_codes"].setdefault("schema_version", 1)
+        config["bili_codes"].setdefault("global", {}).update({
+            "enabled": self.bili_codes_enabled.isChecked(),
+            "request_concurrency": 1,
+            "search_page_limit": self.bili_codes_search_pages.value(),
+            "comment_page_limit": self.bili_codes_comment_pages.value(),
+            "comment_post_limit": self.bili_codes_comment_posts.value(),
+            "request_interval_ms": self.bili_codes_interval.value(),
+        })
+        config["bili_guides"].setdefault("schema_version", 1)
+        config["bili_guides"].setdefault("global", {}).update({
+            "enabled": self.bili_guides_enabled.isChecked(),
+            "video_frame_fallback": self.bili_guides_frame_fallback.isChecked(),
+            "search_page_limit": self.bili_guides_search_pages.value(),
+            "comment_page_limit": self.bili_guides_comment_pages.value(),
+            "comment_post_limit": self.bili_guides_comment_posts.value(),
+            "max_image_results": self.bili_guides_max_images.value(),
+            "cache_max_mb": self.bili_guides_cache_max.value(),
+            "cache_ttl_days": self.bili_guides_cache_ttl.value(),
         })
         config["state"]["close_behavior"] = self.close_behavior_combo.currentData()
         config["state"]["boot_start"] = self.boot_start_check.isChecked()
@@ -1491,12 +2737,52 @@ class MainWindow(FluentWindow):
     @safe_slot
     def save_credentials(self) -> None:
         if self.ai_key_input.text().strip():
-            self.credentials.set_secret("deepseek_api_key", self.ai_key_input.text().strip())
-        if self.wecom_input.text().strip():
-            self.credentials.set_secret("wecom_webhook", self.wecom_input.text().strip())
+            provider = self.ai_provider_input.currentText().strip().lower() or "deepseek"
+            api_key = self.ai_key_input.text().strip()
+            self.credentials.set_secret(f"ai_api_key_{provider}", api_key)
+            # Keep the original name for old integrations and installations.
+            if provider == "deepseek":
+                self.credentials.set_secret("deepseek_api_key", api_key)
+        for name, field in self.notification_credential_fields.items():
+            value = field.text().strip()
+            if value:
+                self.credentials.set_secret(name, value)
         self.ai_key_input.clear()
         self.wecom_input.clear()
+        for field in self.notification_credential_fields.values():
+            field.clear()
         self._info("凭据已保存", "敏感值已存入 Windows Credential Manager，不会写入 JSON。")
+
+    @safe_slot
+    def save_bili_credentials(self) -> None:
+        secret_names = {
+            "SESSDATA": "bili_sessdata",
+            "bili_jct": "bili_jct",
+            "buvid3": "bili_buvid3",
+            "buvid4": "bili_buvid4",
+            "DedeUserID": "bili_dedeuserid",
+            "ac_time_value": "bili_ac_time_value",
+        }
+        for cookie_name, secret_name in secret_names.items():
+            self.credentials.set_secret(secret_name, self.bili_cookie_fields[cookie_name].text().strip())
+            self.bili_cookie_fields[cookie_name].clear()
+        # Remove the old combined-cookie secret so clearing the new fields
+        # cannot unexpectedly resurrect stale login state.
+        self.credentials.set_secret("bili_cookie", "")
+        self._info("B 站凭据已保存", "B 站 Cookie 已存入 Windows Credential Manager，不会写入 JSON。")
+
+    def show_bili_cookie_help(self) -> None:
+        QMessageBox.information(
+            self,
+            "如何获取 B 站 Cookie",
+            "1. 在浏览器中登录 bilibili.com。\n"
+            "2. 按 F12 打开开发者工具，切换到 Network（网络）。\n"
+            "3. 刷新 B 站页面，点击任意 bilibili.com 请求。\n"
+            "4. 在 Headers → Request Headers → Cookie 中找到对应字段。\n"
+            "5. 只复制等号后面的值，分别粘贴到 SESSDATA、bili_jct、buvid3 等字段。\n"
+            "6. 点击“保存 B 站凭据”，再重新扫描兑换码。\n\n"
+            "Cookie 等同于登录凭证，请勿发送给他人、截图或粘贴到第三方网站。"
+        )
 
     @safe_slot
     def record_launch_macro(self) -> None:
@@ -1506,7 +2792,7 @@ class MainWindow(FluentWindow):
         后续 launch_script 会在 pre_launch 后播放此宏把游戏拉到前台。
         流程复用 record_macro 的延迟录制机制，用 _record_is_launch 标志区分保存路径。
         """
-        row = self.games_table.currentRow()
+        row = self._selected_game_row()
         if row < 0 or row >= len(self.games):
             self._info("请选择游戏", "请先在游戏库选择要录制启动宏的游戏")
             return
@@ -1517,9 +2803,28 @@ class MainWindow(FluentWindow):
         self._record_game_id = self.games[row].id
         self._record_name = "launch"
         self._record_is_launch = True
+        self._record_is_stop = False
         # 启动宏通常绑定游戏平台窗口，不复用普通宏的旧目标；倒计时结束时会显式锁定当前前台窗口。
         self._clear_record_target()
         self._info("准备录制启动宏", "请先手动打开游戏平台并定位到游戏图标页面。3 秒后开始录制，录制完成后游戏应已在前台。按 F7 或点击“停止录制（F7）”停止。")
+        QTimer.singleShot(3000, self._start_delayed_recording)
+
+    @safe_slot
+    def record_stop_macro(self) -> None:
+        """Record the GUI actions used to finish a game's lifecycle."""
+        row = self._selected_game_row()
+        if row < 0 or row >= len(self.games):
+            self._info("请选择游戏", "请先在游戏库选择要录制结束宏的游戏")
+            return
+        self._record_game_id = self.games[row].id
+        self._record_name = "stop"
+        self._record_is_launch = False
+        self._record_is_stop = True
+        self._clear_record_target()
+        self._info(
+            "准备录制结束宏",
+            "请先手动打开结束时要操作的程序并定位到目标页面。3 秒后开始录制，完成后按 F7 或点击“停止录制（F7）”。",
+        )
         QTimer.singleShot(3000, self._start_delayed_recording)
 
     @safe_slot
@@ -1537,6 +2842,7 @@ class MainWindow(FluentWindow):
         self._record_game_id = game.id
         self._record_name = name or "未命名宏"
         self._record_is_launch = False
+        self._record_is_stop = False
         self._info("准备录制", "目标窗口已锁定，3 秒后开始录制；按 F7 或点击“停止录制（F7）”按钮停止，可点“暂停录制”暂停。")
         QTimer.singleShot(3000, self._start_delayed_recording)
 
@@ -1556,6 +2862,7 @@ class MainWindow(FluentWindow):
         if not started:
             self._info("无法开始录制", message)
             return
+        self._info("已开始录制", "宏录制已正式开始，请执行操作；完成后按 F7 或点击“停止录制（F7）”。")
         if self._record_target_handle == target_handle:
             self._update_record_target_label()
         # 窗口相对坐标模式：若原点未注入（客户区原点为 0,0，窗口贴左上角或取值失败），
@@ -1636,7 +2943,7 @@ class MainWindow(FluentWindow):
         if editor.exec() != QDialog.DialogCode.Accepted:
             self._info("宏未保存", "已取消编辑，录制内容已丢弃")
             return
-        # 启动宏走独立保存路径：存为 launch.macro 并写入 game.launch_macro 字段
+        # Lifecycle macros use independent paths and game fields.
         if getattr(self, "_record_is_launch", False):
             try:
                 self._save_launch_macro(macro)
@@ -1644,8 +2951,19 @@ class MainWindow(FluentWindow):
                 self._info("启动宏未保存", str(exc))
                 return
             self._record_is_launch = False
+            self._record_is_stop = False
             self.reload_data()
             self._info("启动宏已保存", "该游戏启动时会先播放此宏拉起游戏")
+            return
+        if getattr(self, "_record_is_stop", False):
+            try:
+                self._save_stop_macro(macro)
+            except Exception as exc:
+                self._info("结束宏未保存", str(exc))
+                return
+            self._record_is_stop = False
+            self.reload_data()
+            self._info("结束宏已保存", "该游戏结束时会先启动结束程序，再播放此宏")
             return
         try:
             self.macro_service.save(macro)
@@ -1662,6 +2980,14 @@ class MainWindow(FluentWindow):
         path = self.base_dir / rel_path
         save_macro(macro, path)
         self.library.update_game(macro.meta.game_id, {"launch_macro": rel_path})
+
+    def _save_stop_macro(self, macro: Macro) -> None:
+        """Save an end macro and bind it to game.stop_macro."""
+        from macro_engine.storage import save_macro
+        rel_path = f"macros/{macro.meta.game_id}/stop.macro"
+        path = self.base_dir / rel_path
+        save_macro(macro, path)
+        self.library.update_game(macro.meta.game_id, {"stop_macro": rel_path})
 
     @safe_slot
     def edit_selected_macro(self) -> None:
@@ -1723,8 +3049,10 @@ class MainWindow(FluentWindow):
             self.log_view.appendPlainText("⚠ 未找到目标游戏窗口，请手动切换到游戏窗口后再播放")
         tasks = [TaskRequest(game=game, task_name=entry.get("name", "宏"), kind="macro", macro_path=entry.get("file", ""), task_id=entry.get("id", ""), loop_count=loop_count, speed=speed, start_pos=start_pos)]
         self._prepare_run(tasks)
-        self.scheduler.submit_tasks(tasks)
-        self.scheduler.start()
+        if not self._begin_run_with_power_mode(tasks):
+            self._info("调度器忙碌", "已有调度任务正在提交或运行")
+            return
+        self._notify_scheduler_start(tasks)
         params_desc = f"循环{loop_count if loop_count > 0 else '∞'}、{speed}x"
         if start_pos:
             params_desc += f"、起始({start_pos[0]},{start_pos[1]})"
@@ -1934,6 +3262,309 @@ class MainWindow(FluentWindow):
             "<span style='color:#8a8f98'>点击甘特图中的事件可查看详情；B 站来源链接可直接打开。</span>"
             if filtered else "<span style='color:#8a8f98'>当前筛选条件下没有可显示的日历事件。</span>"
         )
+        self._reload_guide_query_games()
+
+    def _reload_guide_query_games(self) -> None:
+        if not hasattr(self, "guide_query_game_combo"):
+            return
+        config = self.service.load_all()
+        current = self.guide_query_game_combo.currentData()
+        self.guide_query_game_combo.blockSignals(True)
+        self.guide_query_game_combo.clear()
+        for game in config.get("games", []):
+            if isinstance(game, dict) and game.get("id"):
+                self.guide_query_game_combo.addItem(str(game.get("name", game["id"])), str(game["id"]))
+        index = self.guide_query_game_combo.findData(current)
+        if index >= 0:
+            self.guide_query_game_combo.setCurrentIndex(index)
+        elif self.guide_query_game_combo.count():
+            self.guide_query_game_combo.setCurrentIndex(0)
+        self.guide_query_game_combo.blockSignals(False)
+        self._reload_guide_subjects()
+        self._reload_local_guide_candidates()
+
+    def _reload_guide_subjects(self, preferred: str | None = None) -> None:
+        if not hasattr(self, "guide_query_subject"):
+            return
+        game_id = str(self.guide_query_game_combo.currentData() or "")
+        current = preferred if preferred is not None else self.guide_query_subject.currentText()
+        try:
+            from bili_guide_service import GuideDiscoveryService
+            subjects = GuideDiscoveryService(self.base_dir).list_subjects(game_id) if game_id else []
+        except Exception:
+            subjects = []
+        self.guide_query_subject.blockSignals(True)
+        self.guide_query_subject.clear()
+        self.guide_query_subject.addItem("全部主题", "")
+        for subject in subjects:
+            self.guide_query_subject.addItem(subject, subject)
+        if current and self.guide_query_subject.findText(current) >= 0:
+            self.guide_query_subject.setCurrentText(current)
+        elif len(subjects) == 1:
+            self.guide_query_subject.setCurrentText(subjects[0])
+        else:
+            self.guide_query_subject.setCurrentIndex(0)
+        self.guide_query_subject.blockSignals(False)
+
+    def _on_guide_game_changed(self, _index: int) -> None:
+        self._reload_guide_subjects()
+        self._reload_local_guide_candidates()
+
+    def _guide_subject_filter(self) -> str:
+        from bili_guide_service import normalize_subject_query
+        character = normalize_subject_query(self.guide_query_character.currentText())
+        value = character or normalize_subject_query(self.guide_query_subject.currentText())
+        return "" if value in {"", "全部主题"} else value
+
+    def _on_guide_query_input_changed(self, source: QComboBox, text: str) -> None:
+        if not text:
+            self._reload_local_guide_candidates()
+            return
+        other = self.guide_query_subject if source is self.guide_query_character else self.guide_query_character
+        other.blockSignals(True)
+        other.setEditText("")
+        other.blockSignals(False)
+        self._reload_local_guide_candidates()
+
+    def _set_guide_status_filter(self, status: str | None) -> None:
+        self._guide_status_filter = status
+        self._guide_current_page = 1
+        self._reload_local_guide_candidates()
+
+    def _reload_local_guide_candidates(self, *_args) -> None:
+        if not hasattr(self, "guide_grid"):
+            return
+        game_id = str(self.guide_query_game_combo.currentData() or "")
+        if not game_id:
+            self.guide_status_label.setText("没有可用游戏")
+            self._render_guide_gallery([])
+            return
+        try:
+            from bili_guide_service import GuideDiscoveryService
+            service = GuideDiscoveryService(self.base_dir)
+            visible = service.list_library(game_id=game_id, statuses={"candidate", "confirmed", "failed"}, subject=self._guide_subject_filter())
+            for candidate in visible:
+                if not getattr(candidate, "thumbnail_path", None):
+                    thumbnail = service.ensure_thumbnail(candidate.candidate_id)
+                    if thumbnail:
+                        candidate.thumbnail_path = thumbnail
+            missing_titles = [
+                candidate.candidate_id for candidate in visible
+                if not getattr(candidate, "video_title", "") and candidate.candidate_id not in self._guide_title_backfill_started
+            ]
+            if missing_titles:
+                self._guide_title_backfill_started.update(missing_titles)
+                threading.Thread(
+                    target=self._backfill_guide_titles_worker,
+                    args=(missing_titles,),
+                    daemon=True,
+                    name="guide-title-backfill",
+                ).start()
+            counts = {status: sum(1 for item in visible if item.status == status) for status in ("candidate", "confirmed", "failed")}
+            total = len(visible)
+            self.guide_status_label.setText(f"{self.guide_query_game_combo.currentText()} · {self._guide_subject_filter() or '全部主题'}    共 {total} 条本地攻略")
+            for key, label in ((None, "全部可见"), ("candidate", "待验证"), ("confirmed", "已确认"), ("failed", "抓取失败")):
+                count = total if key is None else counts.get(key, 0)
+                button = self._guide_status_buttons.get(str(key))
+                if button:
+                    button.setText(f"{label}  {count}")
+                    button.setChecked(self._guide_status_filter == key)
+            candidates = visible if self._guide_status_filter is None else [item for item in visible if item.status == self._guide_status_filter]
+            self._render_guide_gallery(candidates)
+        except Exception as exc:
+            self.guide_status_label.setText("本地候选读取失败")
+            self._render_guide_gallery([])
+            self.log_view.appendPlainText("攻略：读取本地候选失败：" + str(exc)[:160])
+
+    def _backfill_guide_titles_worker(self, candidate_ids: list[str]) -> None:
+        try:
+            from bili_guide_service import GuideDiscoveryService
+            service = GuideDiscoveryService(self.base_dir)
+            updated = asyncio.run(service.backfill_video_titles(candidate_ids))
+            if updated:
+                self.guide_titles_ready.emit()
+        except Exception as exc:
+            self.log_view.appendPlainText("攻略：回填视频标题失败：" + str(exc)[:160])
+
+    def _render_guide_gallery(self, candidates: list[object]) -> None:
+        while self.guide_grid.count():
+            item = self.guide_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        total_pages = max(1, (len(candidates) + self._guide_page_size - 1) // self._guide_page_size)
+        self._guide_current_page = min(max(1, self._guide_current_page), total_pages)
+        start = (self._guide_current_page - 1) * self._guide_page_size
+        visible = candidates[start:start + self._guide_page_size]
+        game_name = self.guide_query_game_combo.currentText() or "当前游戏"
+        if not visible:
+            empty = BodyLabel("当前筛选条件下暂无本地攻略图。可以保留筛选条件后点击“在线搜索攻略”补充图库。", self.guide_grid_widget)
+            empty.setWordWrap(True)
+            self.guide_grid.addWidget(empty, 0, 0, 1, 3)
+        else:
+            for index, candidate in enumerate(visible):
+                card = GuideCard(candidate, game_name, self.guide_grid_widget)
+                card.open_requested.connect(self._open_guide_detail)
+                self.guide_grid.addWidget(card, index // 3, index % 3)
+        self._render_guide_pagination(total_pages)
+
+    def _render_guide_pagination(self, total_pages: int) -> None:
+        while self.guide_pagination.count():
+            item = self.guide_pagination.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.guide_pagination.addStretch(1)
+        previous = PushButton("上一页", self.guides_page)
+        previous.setEnabled(self._guide_current_page > 1)
+        previous.clicked.connect(lambda: self._change_guide_page(-1))
+        self.guide_pagination.addWidget(previous)
+        self.guide_pagination.addWidget(BodyLabel(f"{self._guide_current_page} / {total_pages}", self.guides_page))
+        next_button = PushButton("下一页", self.guides_page)
+        next_button.setEnabled(self._guide_current_page < total_pages)
+        next_button.clicked.connect(lambda: self._change_guide_page(1))
+        self.guide_pagination.addWidget(next_button)
+        self.guide_pagination.addWidget(BodyLabel("每页显示 12", self.guides_page))
+
+    def _change_guide_page(self, delta: int) -> None:
+        self._guide_current_page += delta
+        self._reload_local_guide_candidates()
+
+    def _guide_game_name(self, game_id: str) -> str:
+        for item in self.service.load_all().get("games", []):
+            if isinstance(item, dict) and str(item.get("id")) == str(game_id):
+                return str(item.get("name", game_id))
+        return str(game_id)
+
+    def _open_guide_detail(self, candidate) -> None:
+        from bili_guide_service import GuideDiscoveryService
+        service = GuideDiscoveryService(self.base_dir)
+        latest = service.get_candidate(candidate.candidate_id) or candidate
+        dialog = GuideDetailDialog(latest, service, self._guide_game_name(latest.game_id), self)
+        dialog.updated.connect(self._reload_local_guide_candidates)
+        dialog.exec()
+
+    def _show_excluded_guides(self) -> None:
+        from bili_guide_service import GuideDiscoveryService
+        service = GuideDiscoveryService(self.base_dir)
+        game_id = str(self.guide_query_game_combo.currentData() or "")
+        dialog = ExcludedGuidesDialog(service.list_excluded(game_id), service, self._guide_game_name, self)
+        dialog.updated.connect(self._reload_local_guide_candidates)
+        dialog.exec()
+
+    def _on_current_page_changed(self, _index: int) -> None:
+        if self.stackedWidget.currentWidget() is self.guides_page:
+            self._reload_local_guide_candidates()
+
+    @safe_slot
+    def query_guides_manually(self) -> None:
+        game_id = self.guide_query_game_combo.currentData()
+        from bili_guide_service import normalize_subject_query
+        character = normalize_subject_query(self.guide_query_character.currentText())
+        theme = normalize_subject_query(self.guide_query_subject.currentText())
+        subject_kind = "character" if character else "theme"
+        subject = character or theme
+        active_input = self.guide_query_character if character else self.guide_query_subject
+        active_input.setEditText(subject)
+        intent = "综合攻略"
+        if not game_id:
+            self._info("无法查询攻略", "请先选择游戏")
+            return
+        if len(subject) < 2:
+            active_input.setFocus()
+            self._info("无法查询攻略", "请输入角色或主题")
+            return
+        if not self.guide_query_button.isEnabled():
+            return
+        self.guide_query_button.setEnabled(False)
+        self.guide_status_label.setText("正在后台查询 B 站攻略…")
+        threading.Thread(target=self._guide_query_worker, args=(str(game_id), subject, intent, subject_kind), daemon=True, name="guide-query").start()
+
+    def _guide_query_worker(self, game_id: str, subject: str, intent: str, subject_kind: str) -> None:
+        try:
+            from bili_guide_service import GuideDiscoveryService
+            service = GuideDiscoveryService(self.base_dir)
+            query_id = service.create_manual_query(game_id, subject, intent, subject_kind)
+            # The explicit online-search button is a user-requested refresh;
+            # do not let the 24-hour local query cache hide newly discovered
+            # pinned guide images.
+            candidates = asyncio.run(service.discover_manual(game_id, subject, intent, subject_kind=subject_kind, force_refresh=True))
+            status = service.last_status.get(query_id, {})
+            if status.get("status") == "partial":
+                detail = str(status.get("error_message", "评论读取部分失败"))[:160]
+                message = f"查询部分完成，共 {len(candidates)} 个候选；{detail}"
+            else:
+                message = f"查询完成，共 {len(candidates)} 个候选"
+            self.guide_query_finished.emit(query_id, candidates, message)
+        except Exception as exc:
+            self.guide_query_finished.emit("", [], "查询失败：" + str(exc)[:160])
+
+    def _on_guide_query_finished(self, trigger_id: str, candidates: object, message: str) -> None:
+        self.guide_query_button.setEnabled(True)
+        self._reload_guide_subjects(preferred=self.guide_query_subject.currentText())
+        self._reload_local_guide_candidates()
+        self.guide_status_label.setText(message)
+        self.log_view.appendPlainText("攻略：" + message)
+        self._info("攻略查询", message)
+
+    @safe_slot
+    def prepare_guide_query_from_event(self) -> None:
+        event = getattr(self, "_selected_calendar_event", None)
+        if event is None:
+            self._info("未选择事件", "请先点击甘特图中的卡池/活动事件")
+            return
+        game_id = str(getattr(event, "game_id", "") or "")
+        game_config = {}
+        try:
+            from bili_guide_service import GuideDiscoveryService
+            service = GuideDiscoveryService(self.base_dir)
+            game_config = service.reconcile_games().get(game_id, {})
+            subjects = service.event_subjects(event, game_config)
+        except Exception as exc:
+            subjects = []
+            self.log_view.appendPlainText("攻略：无法提取日历事件主题：" + str(exc)[:160])
+        game_index = self.guide_query_game_combo.findData(game_id)
+        if game_index < 0:
+            self._reload_guide_query_games()
+            game_index = self.guide_query_game_combo.findData(game_id)
+        if game_index < 0:
+            self._info("无法带入事件", "事件所属游戏不在当前游戏库中")
+            return
+        self.guide_query_game_combo.setCurrentIndex(game_index)
+        game_labels = {
+            re.sub(r"\s+", "", str(value)).lower()
+            for value in [game_id, self.guide_query_game_combo.currentText(), *game_config.get("game_aliases", [])]
+            if str(value).strip()
+        }
+        subject = next(
+            (
+                value for value in subjects
+                if re.sub(r"\s+", "", value).lower() not in game_labels
+            ),
+            str(getattr(event, "title", "") or "").strip(),
+        )
+        self.guide_query_subject.setEditText(subject)
+        self.switchTo(self.guides_page)
+        self.guide_query_subject.lineEdit().setFocus()
+
+    @staticmethod
+    def _guide_candidates_html(candidates: list[object]) -> str:
+        if not candidates:
+            return "<span style='color:#8a8f98'>暂无候选。可能尚未扫描、没有结果，或当前来源暂不可用。</span>"
+        parts = ["<b>攻略图候选</b>"]
+        for candidate in candidates:
+            score = float(getattr(candidate, "score", 0) or 0)
+            status = {"candidate": "待验证", "confirmed": "已确认", "hidden": "已隐藏", "failed": "抓取失败"}.get(getattr(candidate, "status", ""), getattr(candidate, "status", ""))
+            source = str(getattr(candidate, "source_url", ""))
+            link = f"<a href='{html.escape(source, quote=True)}'>打开来源</a>" if source else "无来源链接"
+            failure = f"；{html.escape(str(getattr(candidate, 'failure_reason', '')))}" if getattr(candidate, "failure_reason", None) else ""
+            parts.append(
+                f"<p style='margin:5px 0'><b>{html.escape(status)}</b> {score:.0%} ｜ "
+                f"{html.escape(str(getattr(candidate, 'author_name', '未知作者')))} ｜ "
+                f"{html.escape(str(getattr(candidate, 'source_id', '')))} ｜ {link}<br>"
+                f"匹配：{html.escape('、'.join(getattr(candidate, 'match_reasons', []) or []))}{failure}</p>"
+            )
+        return "".join(parts)
 
     def _hide_calendar_event(self, event: object) -> None:
         """软删除日历事件：保留 B 站原文缓存，但从日历和通知中移除。"""
@@ -1964,6 +3595,7 @@ class MainWindow(FluentWindow):
             QMessageBox.warning(self, "隐藏失败", f"无法更新事件状态：{exc}")
 
     def _show_calendar_event(self, event: object) -> None:
+        self._selected_calendar_event = event
         start_time = getattr(event, "ai_start", None) or getattr(event, "start_time", None)
         end_time = getattr(event, "ai_end", None) or getattr(event, "end_time", None)
         event_type = getattr(event, "event_type", getattr(event, "type", "未分类"))
@@ -1974,6 +3606,15 @@ class MainWindow(FluentWindow):
         if subtype:
             type_display += f" 路 {subtype}"
         source_url = str(getattr(event, "source_url", ""))
+        raw_text = str(getattr(event, "raw_text", "") or "").strip()
+        raw_html = (
+            html.escape(raw_text)
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\n", "<br>")
+            if raw_text
+            else "暂无缓存的动态原文。"
+        )
         link = f"<a href='{html.escape(source_url, quote=True)}'>打开 B 站动态</a>" if source_url else "暂无来源链接"
         self.calendar_event_detail.setHtml(
             f"<h4 style='margin:0 0 6px 0'>{html.escape(str(getattr(event, 'title', '')))}</h4>"
@@ -1982,6 +3623,8 @@ class MainWindow(FluentWindow):
             f"开始：{start_time.strftime('%Y-%m-%d %H:%M') if start_time else '未定'}&nbsp;&nbsp; "
             f"结束：{end_time.strftime('%Y-%m-%d %H:%M') if end_time else '未定'}<br>"
             f"来源：{link}</p>"
+            f"<p style='margin:10px 0 4px 0'><b>动态原文</b></p>"
+            f"<div style='line-height:1.55; white-space:pre-wrap'>{raw_html}</div>"
         )
 
     def save_calendar_fetch_limit(self) -> None:
@@ -1993,38 +3636,6 @@ class MainWindow(FluentWindow):
             self.calendar_status_label.setText(f"每个游戏最多抓取 {self.calendar_max_dynamics.value()} 条动态")
         except Exception as exc:
             self.calendar_status_label.setText(f"抓取条数保存失败：{exc}")
-
-    @safe_slot
-    def analyze_calendar(self) -> None:
-        self.calendar_ai_button.setEnabled(False)
-        self.calendar_status_label.setText("AI 正在精炼日历事件…")
-        game_id = self.calendar_game_filter.currentData()
-        threading.Thread(target=self._analyze_calendar_worker, args=(game_id,), daemon=True, name="calendar-ai").start()
-
-    def _analyze_calendar_worker(self, game_id: str | None) -> None:
-        try:
-            from bili_tracker import BiliTracker
-            tracker = BiliTracker()
-            count = tracker.ai_enrich(game_id)
-            if count:
-                message = f"AI 精炼完成：更新 {count} 条事件"
-            else:
-                message = {
-                    "disabled": "AI 未启用或未配置 API Key，未执行分析",
-                    "api_failed": "AI 请求失败，未写入分析结果，请检查网络和 API 配置",
-                    "api_empty": "AI 返回了空结果，未标记为已分析",
-                    "no_todo": "当前筛选范围内的事件已有 AI 结果",
-                }.get(tracker.last_ai_status, "AI 未产生有效结果，未标记为已分析")
-        except Exception as exc:
-            message = "AI 分析失败：" + str(exc)
-        self.calendar_ai_finished.emit(message)
-
-    def _on_calendar_ai_finished(self, message: str) -> None:
-        self.calendar_ai_button.setEnabled(True)
-        self.reload_calendar()
-        self.calendar_status_label.setText(message)
-        self.log_view.appendPlainText("日历：" + message)
-        self._info("日历 AI 分析", message)
 
     def sync_calendar(self, announce: bool = True) -> None:
         if self._calendar_syncing:
@@ -2041,8 +3652,41 @@ class MainWindow(FluentWindow):
         try:
             from bili_tracker import BiliTracker
             tracker = BiliTracker()
+            # 同步前先自动发现缺失的 UID（已有手动填写的不覆盖）
+            asyncio.run(tracker.auto_discover_missing())
             events = asyncio.run(tracker.sync(force=True))
             visible_events = [event for event in events if not getattr(event, "calendar_hidden", False)]
+            # Queue only card-pool-like events; ordinary calendar activities
+            # must not silently trigger media discovery.
+            try:
+                from bili_guide_service import GuideDiscoveryService
+                guide_service = GuideDiscoveryService(self.base_dir)
+                for event in visible_events:
+                    event_text = f"{getattr(event, 'title', '')} {getattr(event, 'raw_text', '')}"
+                    is_pool = getattr(event, "ai_subtype", "") == "卡池开放" or (
+                        getattr(event, "event_type", "") == "activity"
+                        and re.search(r"卡池|招募|祈愿|唤取|寻访|抽取|召唤|构建|调度", event_text)
+                    )
+                    if is_pool and getattr(event, "dynamic_id", ""):
+                        guide_service.enqueue(
+                            "calendar_event",
+                            str(event.dynamic_id),
+                            game_id=str(event.game_id),
+                            event_snapshot={
+                                "dynamic_id": str(event.dynamic_id),
+                                "game_id": str(event.game_id),
+                                "event_type": str(getattr(event, "event_type", "activity")),
+                                "title": str(getattr(event, "title", "")),
+                                "raw_text": str(getattr(event, "raw_text", "")),
+                                "ai_subtype": str(getattr(event, "ai_subtype", "") or ""),
+                                "ai_summary": str(getattr(event, "ai_summary", "") or ""),
+                                "start_time": getattr(event, "start_time", None).isoformat() if getattr(event, "start_time", None) else None,
+                                "end_time": getattr(event, "end_time", None).isoformat() if getattr(event, "end_time", None) else None,
+                            },
+                        )
+                asyncio.run(guide_service.run_queue())
+            except Exception as exc:
+                print("[GuideDiscovery] 入队失败：", str(exc)[:120])
             summary = self.calendar_notifications.push_new_event_summary(visible_events, tracker)
             config = self.service.load_all()
             tracker_state = config["state"].setdefault("bili_tracker", {})
@@ -2076,6 +3720,7 @@ class MainWindow(FluentWindow):
 
     def _poll_events(self) -> None:
         self._maybe_auto_start()
+        self._process_calendar_triggers()
         while True:
             try:
                 event = self.events.get_nowait()
@@ -2092,12 +3737,32 @@ class MainWindow(FluentWindow):
                         self.pause_play_btn.setText("暂停播放")
                 elif event.type == "task_done":
                     self.runtime_status[event.game_id] = "已完成"
+                elif event.type == "task_failed":
+                    self.runtime_status[event.game_id] = "失败"
                 elif event.type == "task_timeout":
                     self.runtime_status[event.game_id] = "超时"
                 elif event.type == "log" and event.message.startswith("fail"):
                     self.runtime_status[event.game_id] = "失败"
                 self._refresh_game_status_row(event.game_id)
-            if event.type == "task_timeout" and scheduler_config.get("notify_script_log", True):
+            retry_after_terminal = False
+            shutdown_after_completion = False
+            if event.type in {"schedule_complete", "schedule_failed"}:
+                # 先保存本轮结果，再根据本轮失败/超时结果决定是否重试。
+                self._save_last_failed_tasks(event)
+                shutdown_after_completion = (
+                    event.type == "schedule_complete"
+                    and self._active_daily_auto_run
+                    and bool(scheduler_config.get("shutdown_after_schedule", False))
+                )
+                if self._active_daily_auto_run:
+                    retry_config = self.service.load_all()["scheduler"]
+                    if retry_config.get("retry_failed_on_next_auto_start", False):
+                        self._daily_retry_tasks = self._load_retry_tasks(retry_config)
+                    retry_after_terminal = bool(self._daily_retry_tasks)
+                self._active_daily_auto_run = False
+                if not retry_after_terminal:
+                    self._restore_scheduler_power_mode()
+            if False and event.type == "task_timeout" and scheduler_config.get("notify_script_log", True):
                 try:
                     import wecom_bot
                     wecom_bot.push_timeout(
@@ -2109,17 +3774,74 @@ class MainWindow(FluentWindow):
                     )
                 except Exception as exc:
                     self.log_view.appendPlainText(f"通知发送失败：{exc}")
+            if False and event.type == "task_failed" and scheduler_config.get("notify_script_log", True):
+                threading.Thread(
+                    target=self._push_error_notification,
+                    args=(event.game_name, list(event.error_lines) or [event.message],
+                          list(event.completed_games), event.total),
+                    daemon=True, name="notify-task-failure",
+                ).start()
             if event.type == "schedule_complete":
                 self.overview_status.setText("调度器：空闲")
                 self.stop_play_btn.setVisible(False)
                 self.pause_play_btn.setVisible(False)
+                if shutdown_after_completion:
+                    self._schedule_system_shutdown()
                 if scheduler_config.get("notify_script_log", True):
                     threading.Thread(
-                        target=self._push_completion_notification,
-                        args=(list(event.completed_games), event.total), daemon=True, name="notify-completion",
+                        target=self._push_run_completion_notification,
+                        args=(event,), daemon=True, name="notify-completion",
+                    ).start()
+            elif event.type == "schedule_failed":
+                self.overview_status.setText("璋冨害鍣細绌洪棽")
+                self.stop_play_btn.setVisible(False)
+                self.pause_play_btn.setVisible(False)
+                if scheduler_config.get("notify_script_log", True):
+                    threading.Thread(
+                        target=self._push_failure_notification,
+                        args=(event,), daemon=True, name="notify-run-failure",
                     ).start()
             elif event.type == "task_start":
                 self.overview_status.setText(f"调度器：运行中（{event.running_count}）")
+            if retry_after_terminal:
+                self._start_daily_retry()
+
+    def _push_run_completion_notification(self, event) -> None:
+        try:
+            import wecom_bot
+            completed = [item.get("game_name", "") for item in event.succeeded_tasks]
+            ok = wecom_bot.push_completion(completed, event.total)
+            detail = wecom_bot.last_notification_failure()
+            self.notification_finished.emit(
+                "完成通知已发送" if ok else "完成通知发送失败" + (f"：{detail}" if detail else "")
+            )
+        except Exception as exc:
+            self.notification_finished.emit("完成通知发送失败：" + str(exc))
+
+    def _push_failure_notification(self, event) -> None:
+        try:
+            import ai_analyzer
+            import wecom_bot
+            failure_items = (
+                list(event.failed_tasks)
+                + list(event.timeout_tasks)
+                + list(event.unfinished_tasks)
+            )
+            ai_summary = ai_analyzer.analyze_failure_report(failure_items)
+            ok = wecom_bot.push_failure(
+                succeeded_games=[item.get("game_name", "") for item in event.succeeded_tasks],
+                total=event.total,
+                failed_tasks=event.failed_tasks,
+                timeout_tasks=event.timeout_tasks,
+                unfinished_tasks=event.unfinished_tasks,
+                ai_diagnosis=ai_summary,
+            )
+            detail = wecom_bot.last_notification_failure()
+            self.notification_finished.emit(
+                "失败/超时通知已发送" if ok else "失败/超时通知发送失败" + (f"：{detail}" if detail else "")
+            )
+        except Exception as exc:
+            self.notification_finished.emit("失败/超时通知发送失败：" + str(exc))
 
     def _push_completion_notification(self, completed_games: list[str], total: int) -> None:
         ai_summary = ""
@@ -2138,15 +3860,119 @@ class MainWindow(FluentWindow):
                 ai_summary = ai_analyzer.analyze_completion(summaries)
             import wecom_bot
             ok = wecom_bot.push_completion(completed_games, total, ai_summary=ai_summary)
-            message = "完成报告已发送" if ok else "完成报告发送失败"
+            detail = wecom_bot.last_notification_failure()
+            message = "完成报告已发送" if ok else "完成报告发送失败" + (f"：{detail}" if detail else "")
             if ai_summary:
                 message += "（含 AI 异常摘要）"
         except Exception as exc:
             message = "完成报告发送失败：" + str(exc)
         self.notification_finished.emit(message)
 
+    def _push_error_notification(self, game_name: str, error_lines: list[str],
+                                  completed_games: list[str], total: int) -> None:
+        try:
+            import wecom_bot
+            ok = wecom_bot.push_error(game_name, error_lines, completed_games, total)
+            detail = wecom_bot.last_notification_failure()
+            self.notification_finished.emit(
+                f"{game_name} 失败通知已发送" if ok else f"{game_name} 失败通知发送失败" + (f"：{detail}" if detail else "")
+            )
+        except Exception as exc:
+            self.notification_finished.emit(f"{game_name} 失败通知发送失败：{exc}")
+
     def _on_notification_finished(self, message: str) -> None:
         self.log_view.appendPlainText("通知：" + message)
+
+    def _load_retry_tasks(self, scheduler_config: dict) -> list[TaskRequest]:
+        """Resolve persisted failures against the current game library."""
+        saved = scheduler_config.get("last_failed_tasks", [])
+        if not isinstance(saved, list):
+            return []
+        games_by_id = {str(game.id): game for game in self.games}
+        tasks: list[TaskRequest] = []
+        seen: set[str] = set()
+        for item in saved:
+            if not isinstance(item, dict):
+                continue
+            game_id = str(item.get("game_id", "")).strip()
+            game = games_by_id.get(game_id)
+            if not game or game.id in seen or not game.enabled or game.tracking_only:
+                continue
+            if not game.launch_file and not getattr(game, "adapter_id", "") and not getattr(game, "task_mode", ""):
+                continue
+            task_name = str(item.get("task_name", "") or "")
+            if not task_name:
+                task_name, _ = self.library.resolve_task(game, "使用游戏默认任务")
+            tasks.append(TaskRequest(game=game, task_name=task_name))
+            seen.add(game.id)
+        return tasks
+
+    def _save_last_failed_tasks(self, event) -> None:
+        """Persist only terminal failed/timeout game tasks for the next run."""
+        failures = []
+        seen: set[str] = set()
+        for item in list(event.failed_tasks) + list(event.timeout_tasks) + list(event.unfinished_tasks):
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("kind", "script") or "script") != "script":
+                continue
+            game_id = str(item.get("game_id", "")).strip()
+            if not game_id or game_id in seen:
+                continue
+            failures.append({
+                "game_id": game_id,
+                "task_name": str(item.get("task_name", "") or ""),
+                "kind": "script",
+                "status": str(item.get("status", "failed") or "failed"),
+            })
+            seen.add(game_id)
+        config = self.service.load_all()
+        scheduler = config["scheduler"]
+        scheduler["last_failed_tasks"] = failures
+        scheduler["last_failed_at"] = datetime.now().isoformat(timespec="seconds") if failures else ""
+        report = self.service.save_section("scheduler", scheduler)
+        if not report.is_healthy:
+            self.log_view.appendPlainText("失败任务重试记录保存失败：" + "；".join(issue.message for issue in report.issues))
+
+    def _schedule_system_shutdown(self) -> None:
+        """Schedule a delayed Windows shutdown after a successful daily run."""
+        if self._shutdown_scheduled:
+            return
+        command = [
+            "shutdown.exe", "/s", "/t", "60",
+            "/c", "Automatic game schedule completed",
+        ]
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+                close_fds=True,
+            )
+        except Exception as exc:
+            self.log_view.appendPlainText(f"自动调度完成后关机启动失败：{exc}")
+            return
+        self._shutdown_scheduled = True
+        self.log_view.appendPlainText("自动调度已全部完成，系统将在 60 秒后关机；可执行 shutdown /a 取消")
+
+    def _start_daily_retry(self) -> None:
+        tasks = list(self._daily_retry_tasks)
+        self._daily_retry_tasks = []
+        if not tasks or self.scheduler.is_running():
+            return
+        self._prepare_run(tasks)
+        if not self._begin_run_with_power_mode(tasks):
+            self.log_view.appendPlainText("上一轮失败/超时任务重试提交失败")
+            return
+        self.log_view.appendPlainText(
+            "🔁 每日首轮调度结束，开始重试上一轮失败/超时任务：" +
+            "、".join(task.game.name for task in tasks)
+        )
+        self._active_daily_auto_run = True
+        self._notify_scheduler_start(tasks)
 
     def _maybe_auto_start(self) -> None:
         scheduler = self.service.load_all()["scheduler"]
@@ -2157,7 +3983,145 @@ class MainWindow(FluentWindow):
         key = f"{now.date().isoformat()}-{schedule_time}"
         if now.strftime("%H:%M") == schedule_time and key != self._last_auto_start_key:
             self._last_auto_start_key = key
-            self.start_checked()
+            self._shutdown_scheduled = False
+
+            # 候选重试任务在首轮结束后从本轮 terminal event 生成。
+            self._daily_retry_tasks = []
+
+            # ① 日历联动：检查今天是否有版本更新/维护事件，自动排除对应游戏
+            excluded_game_ids: set[str] = set()
+            excluded_events: dict[str, str] = {}
+            if scheduler.get("calendar_exclude_scheduling", True):
+                try:
+                    from bili_tracker import BiliTracker
+                    tracker = BiliTracker()
+                    today_events = tracker.get_today_events()
+                    for evt in today_events:
+                        if evt.calendar_hidden:
+                            continue
+                        # AI 分类是日历上展示给用户的最终分类；仅在没有 AI 分类时
+                        # 才回退到解析器的低层 event_type，避免“活动”被旧的
+                        # version 标记误判为版本更新。
+                        if calendar_event_blocks_scheduling(evt):
+                            excluded_game_ids.add(evt.game_id)
+                            if evt.game_id not in excluded_events:
+                                excluded_events[evt.game_id] = evt.title
+                except Exception as exc:
+                    self.log_view.appendPlainText(f"[日历联动] 检查日历事件失败：{exc}")
+
+            if excluded_game_ids:
+                names = "、".join(
+                    next((g.name for g in self.games if g.id == gid), gid)
+                    for gid in excluded_game_ids
+                )
+                self.log_view.appendPlainText(
+                    f"[日历联动] 检测到 {len(excluded_game_ids)} 个游戏存在版本更新/维护，已自动排除：{names}")
+
+            self.start_checked(
+                excluded_game_ids=excluded_game_ids or None,
+                excluded_events=excluded_events or None,
+                send_start_notification=True,
+                is_daily_auto=True,
+            )
+
+    def _process_calendar_triggers(self) -> None:
+        """每日一次的日历联动触发：前瞻直播→兑换码扫描，卡池开放→攻略图搜索。
+
+        用 _last_calendar_trigger_date 确保每天只执行一次。
+        """
+        today_str = datetime.now().date().isoformat()
+        if self._last_calendar_trigger_date == today_str:
+            return
+        self._last_calendar_trigger_date = today_str
+
+        try:
+            from bili_tracker import BiliTracker
+            tracker = BiliTracker()
+            all_events = tracker.get_all_events()
+        except Exception as exc:
+            self.log_view.appendPlainText(f"[日历联动] 获取日历事件失败：{exc}")
+            return
+
+        today = datetime.now().date()
+        yesterday = today - timedelta(days=1)
+
+        # ② 前瞻直播/活动次日 → 兑换码扫描
+        code_service = None
+        code_game_ids: list[str] = []
+        if self.service.load_all()["scheduler"].get("calendar_auto_code_scan", True):
+            for evt in all_events:
+                if evt.calendar_hidden:
+                    continue
+                # 判断是否为"版本前瞻"类事件：ai_subtype 或标题含关键词
+                is_preview = (
+                    evt.ai_subtype == "版本前瞻"
+                    or (evt.ai_type == "版本更新" and "前瞻" in (evt.title or ""))
+                    or (evt.event_type == "version" and "前瞻" in (evt.title or ""))
+                )
+                if not is_preview:
+                    continue
+                # 事件昨天开始 → 今天触发扫描
+                evt_start = (evt.ai_start or evt.start_time).date() if (evt.ai_start or evt.start_time) else None
+                if evt_start != yesterday:
+                    continue
+                code_game_ids.append(evt.game_id)
+                game_name = tracker.get_game_name(evt.game_id)
+                self.log_view.appendPlainText(
+                    f"[日历联动] 📢 检测到昨日“{evt.title}”，已自动触发 {game_name} 的兑换码扫描")
+
+        if code_game_ids:
+            try:
+                from bili_code_service import BiliCodeService
+                code_service = BiliCodeService(self.base_dir)
+                for gid in code_game_ids:
+                    code_service.enqueue(gid, force=True)
+                import asyncio
+                threading.Thread(
+                    target=lambda: asyncio.run(code_service.run_queue()),
+                    daemon=True, name="code-calendar-trigger",
+                ).start()
+            except Exception as exc:
+                self.log_view.appendPlainText(f"[日历联动] 兑换码扫描触发失败：{exc}")
+
+        # ③ 卡池开放当天 → 攻略图搜索
+        if self.service.load_all()["scheduler"].get("calendar_auto_guide_search", True):
+            try:
+                from bili_guide_service import GuideDiscoveryService
+                guide_service = GuideDiscoveryService(self.base_dir)
+            except Exception as exc:
+                self.log_view.appendPlainText(f"[日历联动] 创建攻略图服务失败：{exc}")
+                guide_service = None
+
+            if guide_service is not None:
+                for evt in all_events:
+                    if evt.calendar_hidden:
+                        continue
+                    # 判断是否为卡池开放事件
+                    is_banner = (
+                        evt.ai_subtype == "卡池开放"
+                        or (evt.ai_type == "活动" and "卡池" in (evt.title or ""))
+                        or (evt.event_type == "activity" and "卡池" in (evt.title or ""))
+                    )
+                    if not is_banner:
+                        continue
+                    # 事件今天开始 → 触发攻略图搜索
+                    evt_start = (evt.ai_start or evt.start_time).date() if (evt.ai_start or evt.start_time) else None
+                    if evt_start != today:
+                        continue
+                    game_name = tracker.get_game_name(evt.game_id)
+                    self.log_view.appendPlainText(
+                        f"[日历联动] 📢 检测到今天“{evt.title}”卡池开放，已自动触发 {game_name} 的攻略图搜索")
+                    try:
+                        # 在后台线程中执行攻略图搜索
+                        import asyncio
+                        threading.Thread(
+                            target=lambda e=evt: asyncio.run(
+                                guide_service.discover_for_event(e, force_refresh=True)
+                            ),
+                            daemon=True, name="guide-calendar-trigger",
+                        ).start()
+                    except Exception as exc:
+                        self.log_view.appendPlainText(f"[日历联动] 攻略图搜索触发失败：{exc}")
 
     def _reset_daily_statuses(self) -> None:
         today = datetime.now().date().isoformat()
@@ -2183,6 +4147,34 @@ class MainWindow(FluentWindow):
             gpu = load_monitor.get_gpu_percent()
             cpu_text = "--" if cpu is None else f"{cpu:.0f}%"
             gpu_text = "--" if gpu is None else f"{gpu:.0f}%"
+            ram_used = None
+            if available is not None and total:
+                ram_used = max(0, min(100, (1 - available / total) * 100))
+            for key, value, text, threshold in (
+                ("cpu", cpu, cpu_text, getattr(self, "cpu_threshold_input", None)),
+                ("ram", ram_used, f"可用 {available}/{total} MB", getattr(self, "ram_threshold_input", None)),
+                ("gpu", gpu, gpu_text, getattr(self, "gpu_threshold_input", None)),
+            ):
+                if key not in self.resource_bars:
+                    continue
+                bar, value_label = self.resource_bars[key]
+                bar.setValue(int(value or 0))
+                value_label.setText(text)
+                limit = threshold.value() if threshold is not None else 80
+                danger = key == "ram" and available is not None and available < limit
+                danger = danger or (key != "ram" and value is not None and value >= limit)
+                near_limit = (
+                    key == "ram" and available is not None and available < limit * 1.2
+                ) or (
+                    key != "ram" and value is not None and value >= limit * 0.8
+                )
+                color = "#e85d5d" if danger else ("#f59e0b" if near_limit else "#3b82f6")
+                bar.setStyleSheet(f"QProgressBar::chunk {{ background: {color}; border-radius: 4px; }}")
+            self.resource_threshold_label.setText(
+                f"阈值：CPU {self.cpu_threshold_input.value()}% | "
+                f"可用内存下限 {self.ram_threshold_input.value()} MB | "
+                f"GPU {self.gpu_threshold_input.value()}%"
+            )
             self.resource_label.setText(
                 f"CPU: {cpu_text} | 内存可用: {available}/{total} MB | GPU: {gpu_text} | "
                 f"运行: {self.scheduler.running_count} | 队列: {self.scheduler.pending_count}"
@@ -2196,7 +4188,7 @@ class MainWindow(FluentWindow):
                 item = self.games_table.item(row, 4)
                 if item:
                     item.setText(self.runtime_status.get(game_id, game.display_status()))
-                if self.games_table.currentRow() == row:
+                if self._selected_game_row() == row:
                     self._show_game_detail(row, 0)
                 break
 
@@ -2210,6 +4202,13 @@ class MainWindow(FluentWindow):
             self.hide()
             self._info("已最小化到托盘", "可从托盘菜单恢复窗口或退出")
             return
+        # A real application exit must stop the scheduler before the UI
+        # process disappears; otherwise its independently spawned Python
+        # scripts can remain alive after the controller closes.
+        if self.scheduler.is_running():
+            self.scheduler.stop()
+            self.scheduler.wait(5.0)
+        self._restore_scheduler_power_mode()
         self.tray.stop()
         event.accept()
 
@@ -2227,4 +4226,8 @@ class MainWindow(FluentWindow):
     def _quit_application(self) -> None:
         self._quitting = True
         self.close()
-
+        # The window may already be hidden in tray mode, so closing it does
+        # not necessarily trigger Qt's last-window shutdown automatically.
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()

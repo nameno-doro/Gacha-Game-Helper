@@ -6,6 +6,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+import script_adapters
+
 
 @dataclass
 class DiscoveryCandidate:
@@ -34,14 +36,10 @@ class DiscoveryService:
         for child in root.iterdir():
             if not child.is_dir():
                 continue
-            if (child / "MFAAvalonia.exe").exists():
-                candidates.append(DiscoveryCandidate(child.name, str(child), "MaaFramework", "high"))
-            elif (child / "main.py").exists():
-                candidates.append(DiscoveryCandidate(child.name, str(child), "python-script", "high"))
-            elif (child / "agent" / "main.py").exists():
-                candidates.append(DiscoveryCandidate(child.name, str(child), "python-script", "high", "agent/main.py"))
-            elif any(child.glob("*.bat")):
-                candidates.append(DiscoveryCandidate(child.name, str(child), "batch", "medium"))
+            probe = script_adapters.probe_project(child)
+            if probe.adapter_id != "unknown":
+                detail = probe.host_entrypoint or probe.entrypoint
+                candidates.append(DiscoveryCandidate(child.name, str(child), probe.legacy_game_type, probe.confidence, detail))
         return candidates
 
     def inspect_script_directory(self, directory: Path | str) -> DiscoveryCandidate | None:
@@ -49,14 +47,10 @@ class DiscoveryService:
         folder = Path(directory)
         if not folder.is_dir():
             return None
-        if (folder / "MFAAvalonia.exe").exists():
-            return DiscoveryCandidate(folder.name, str(folder), "MaaFramework", "high")
-        if (folder / "main.py").exists():
-            return DiscoveryCandidate(folder.name, str(folder), "python-script", "high")
-        if (folder / "agent" / "main.py").exists():
-            return DiscoveryCandidate(folder.name, str(folder), "python-script", "high", "agent/main.py")
-        if any(folder.glob("*.bat")):
-            return DiscoveryCandidate(folder.name, str(folder), "batch", "medium")
+        probe = script_adapters.probe_project(folder)
+        if probe.adapter_id != "unknown":
+            detail = probe.host_entrypoint or probe.entrypoint
+            return DiscoveryCandidate(folder.name, str(folder), probe.legacy_game_type, probe.confidence, detail)
         return None
 
     def discover_shortcuts(self) -> list[DiscoveryCandidate]:

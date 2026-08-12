@@ -262,6 +262,28 @@ class PlayerParamsTests(unittest.TestCase):
         self.assertAlmostEqual(delays[0], 0.1, places=4)
         self.assertAlmostEqual(delays[1], 0.0, places=4)
 
+    def test_focus_is_reclaimed_when_another_window_interferes(self) -> None:
+        from macro_engine.player import MacroPlayer
+        from macro_engine.models import WindowSignature
+
+        target = type("Info", (), {"handle": 10, "window_left": 0, "window_top": 0})()
+        other = type("Info", (), {"handle": 20, "window_left": 0, "window_top": 0})()
+        player = MacroPlayer()
+        current = [other]
+        player.guard.foreground = lambda: current[0]
+        player.guard.matches = lambda info, _sig: (info is target, "focus lost")
+        player.guard.find_window = lambda _sig: 10
+
+        def reclaim(_handle, **_kwargs):
+            current[0] = target
+            return True
+
+        player.guard.bring_to_forefront = reclaim
+        info, message = player._ensure_target_foreground(WindowSignature(process_name="game.exe"))
+
+        self.assertIs(info, target)
+        self.assertEqual(message, "focus lost")
+
 
 class TaskRequestParamsTests(unittest.TestCase):
     """测试 TaskRequest 回放参数默认值。"""

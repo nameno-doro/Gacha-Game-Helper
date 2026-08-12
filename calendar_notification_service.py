@@ -1,7 +1,7 @@
 """Calendar notification policy shared by the Fluent UI and tests."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, time as datetime_time, timedelta
 from typing import Callable, Iterable
 
 import ai_analyzer
@@ -51,6 +51,8 @@ def build_summary_template(items: Iterable[tuple[str, object]], title: str = "�
 class CalendarNotificationService:
     """Send de-duplicated calendar summaries and date reminders."""
 
+    DAILY_PUSH_TIME = datetime_time(hour=6)
+
     def __init__(
         self,
         config_service: object,
@@ -68,6 +70,9 @@ class CalendarNotificationService:
     def _save(self, config: dict) -> None:
         self.config_service.save_all(config)
 
+    def _before_daily_push_time(self) -> bool:
+        return self.now().time() < self.DAILY_PUSH_TIME
+
     @staticmethod
     def _notifiable(tracker: object, event: object) -> bool:
         checker = getattr(tracker, "is_notifiable_event", None)
@@ -77,6 +82,8 @@ class CalendarNotificationService:
         config, state = self._state()
         if not config["scheduler"].get("notify_calendar", True):
             return "日历通知已关闭"
+        if self._before_daily_push_time():
+            return "等待每日 6:00 后推送日历"
         pushed_ids = set(map(str, state.get("pushed_event_ids", [])))
         items = [
             (tracker.get_game_name(event.game_id), event)
@@ -106,8 +113,14 @@ class CalendarNotificationService:
             return "日历通知已关闭"
         now = self.now()
         today = now.date()
+        today_key = today.isoformat()
+        if now.time() < self.DAILY_PUSH_TIME:
+            return "等待每日 6:00 后检查日历"
+        if state.get("calendar_reminder_date") == today_key:
+            return "今日 6:00 日历提醒已检查"
         tomorrow = today + timedelta(days=1)
         sent = dict(state.get("calendar_sent", {}))
+        pushed_ids = set(map(str, state.get("pushed_event_ids", [])))
         today_items: list[tuple[str, object]] = []
         tomorrow_items: list[tuple[str, object]] = []
         for event in tracker.get_all_events():
@@ -115,22 +128,34 @@ class CalendarNotificationService:
             if not start or not self._notifiable(tracker, event):
                 continue
             game_name = tracker.get_game_name(event.game_id)
-            if start.date() == today and sent.get(f"today|{event_id(event)}") != today.isoformat():
+            eid = event_id(event)
+            if eid in pushed_ids:
+                continue
+            if start.date() == today and sent.get(f"today|{eid}") != today_key:
                 today_items.append((game_name, event))
-            elif start.date() == tomorrow and sent.get(f"tomorrow|{event_id(event)}") != today.isoformat():
+            elif start.date() == tomorrow and sent.get(f"tomorrow|{eid}") != today_key:
                 tomorrow_items.append((game_name, event))
 
+        reminder_items = today_items + tomorrow_items
         sent_count = 0
-        for label, items, prefix in (
-            ("今日更新提醒", today_items, "today"),
-            ("明天更新预告", tomorrow_items, "tomorrow"),
-        ):
-            content = build_summary_template(items, label)
+        if reminder_items:
+            payloads = [event_payload(event, game_name) for game_name, event in reminder_items]
+            content = ai_analyzer.summarize_updates(payloads) or build_summary_template(
+                reminder_items, "日历日期提醒"
+            )
             if content and self.send_markdown(content):
-                sent_count += len(items)
-                for _, event in items:
-                    sent[f"{prefix}|{event_id(event)}"] = today.isoformat()
+                sent_count = len(reminder_items)
+                for _, event in today_items:
+                    sent[f"today|{event_id(event)}"] = today_key
+                for _, event in tomorrow_items:
+                    sent[f"tomorrow|{event_id(event)}"] = today_key
+                pushed_ids.update(event_id(event) for _, event in reminder_items)
+        # A failed notification should remain retryable during the same day;
+        # an empty or successfully sent batch is considered checked.
+        if not reminder_items or sent_count:
+            state["calendar_reminder_date"] = today_key
+        state["pushed_event_ids"] = sorted(pushed_ids)[-2000:]
         if sent_count:
             state["calendar_sent"] = sent
-            self._save(config)
+        self._save(config)
         return f"已发送 {sent_count} 条日期提醒" if sent_count else "没有待发送的日期提醒"
