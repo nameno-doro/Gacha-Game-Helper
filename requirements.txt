@@ -1,6 +1,6 @@
 PySide6==6.9.1
 PySide6-Fluent-Widgets==1.8.3
-bilibili-api-python
+bilibili-api-python==17.4.2
 pystray>=0.19
 Pillow>=10
 py7zr>=0.20

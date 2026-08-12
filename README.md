@@ -4,6 +4,8 @@ Windows 上的本地自动化任务总控。它把已有的游戏自动化项目
 
 项目只管理自动化任务及其运行状态，不提供或内置任何游戏脚本，也不会绕过游戏、平台或服务规则。请只使用你有权运行的自动化内容，并自行遵守相关规则。
 
+本项目自身代码采用 [GNU GPL v3 或更高版本](LICENSE)。直接依赖及其许可证见 [第三方依赖与许可](THIRD_PARTY_NOTICES.md)；其中 Fluent Widgets 的商业使用需要遵守其上游商业许可。
+
 ## 功能概览
 
 - **游戏库**：扫描受管目录、导入外部脚本目录、在线查找并导入公开项目，或仅添加用于动态追踪的游戏。
@@ -173,6 +175,12 @@ python launcher.py --version
 - 保存前会校验配置；损坏 JSON 会被移到 `config/backups/invalid/`，需要恢复时可保留现有文件后再处理。
 - 不建议运行期间直接编辑配置文件。需要变更时优先使用界面；若必须手工恢复，请先关闭程序并保留备份。
 
+## 许可证与贡献
+
+- 修改和再发布本项目时请遵守 [LICENSE](LICENSE)。
+- 第三方依赖不是本项目源码的一部分，许可证和版权归各自上游所有。
+- 发现安全问题请参考 [SECURITY.md](SECURITY.md)，不要在公开 Issue 中提交 Cookie、Token、Webhook 或完整运行日志。
+
 ## 常见问题
 
 ### 双击后提示缺少 Python 或界面依赖
@@ -235,6 +243,9 @@ log_scanner.py              脚本日志扫描、异常分级与结果诊断
 maa_runner.py               Maa 项目运行适配
 update_checker.py           应用和脚本版本检查
 self_updater.py             应用更新下载、替换与重启
+LICENSE                     项目 GPL-3.0-or-later 许可证
+THIRD_PARTY_NOTICES.md      直接依赖、上游链接和分发注意事项
+SECURITY.md                 安全问题报告说明
 bili_tracker.py             B 站动态同步、事件解析与缓存
 bili_content_gateway.py     B 站内容访问、规范化、限流、退避与来源暂停
 bili_code_service.py        兑换码提取、14 天去重、用户排除与独立索引
