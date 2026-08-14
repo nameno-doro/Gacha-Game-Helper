@@ -317,10 +317,15 @@ def list_vm_instances(install: MuMuInstallation) -> list[MuMuVMInstance]:
 
 
 def launch_command(install: MuMuInstallation, vm_index: int = 0) -> str:
-    """生成启动指定 VM 实例的 pre_launch 命令。
-
-    使用 MuMuManager.exe launch --vmindex <N> 命令启动模拟器。
-    """
+    """生成可被调度器解析和精确清理的 VM 启动命令。"""
+    cli_candidates = (
+        install.install_path / "nx_main" / "mumu-cli.exe",
+        install.manager_path.parent / "mumu-cli.exe",
+    )
+    for cli_path in cli_candidates:
+        if cli_path.is_file():
+            return f'"{cli_path}" control -v {vm_index} launch'
+    # 老版本没有 mumu-cli 时保留 Manager 方案作为兼容回退。
     return f'"{install.manager_path}" launch --vmindex {vm_index}'
 
 

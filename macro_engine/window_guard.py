@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import time
 from ctypes import wintypes
 from dataclasses import dataclass
 
@@ -46,7 +47,12 @@ class WindowGuard:
         pid = wintypes.DWORD()
         self.user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
         rect = wintypes.RECT()
-        self.user32.GetClientRect(handle, ctypes.byref(rect))
+        # A window can be destroyed/recreated between IsWindow() and this call
+        # (common while WeGame hands off to NIKKE).  Treat the stale handle as
+        # unavailable so callers can reacquire a fresh HWND instead of using a
+        # zero-sized/invalid client rectangle.
+        if not self.user32.GetClientRect(handle, ctypes.byref(rect)):
+            return None
         # 客户区左上角屏幕坐标：对客户区 (0,0) 调 ClientToScreen 转换。
         # 顶层窗口 GetClientRect 的 left/top 恒为 0，故直接转换原点即可。
         origin = wintypes.POINT(0, 0)
@@ -89,7 +95,7 @@ class WindowGuard:
         self.user32.EnumWindows(enum_proc, 0)
         return matched[0] if matched else 0
 
-    def bring_to_forefront(self, handle: int) -> bool:
+    def _bring_to_forefront_basic(self, handle: int) -> bool:
         """把指定窗口激活到前台。返回是否成功调用了 SetForegroundWindow。
 
         Windows 对 SetForegroundWindow 有严格限制：只有当调用进程已在前台、
@@ -111,6 +117,44 @@ class WindowGuard:
         except Exception:
             return False
 
+
+    # Retrying foreground activation is shared by launch macros and per-action
+    # focus recovery.
+    def bring_to_forefront(self, handle: int, retries: int = 5) -> bool:
+        if not handle or not self.user32.IsWindow(handle):
+            return False
+        for _ in range(max(1, retries)):
+            attached = False
+            foreground_thread = 0
+            current_thread = 0
+            try:
+                self.user32.ShowWindow(handle, 9)
+                self.user32.BringWindowToTop(handle)
+                foreground = self.user32.GetForegroundWindow()
+                foreground_thread = self.user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+                current_thread = self.kernel32.GetCurrentThreadId()
+                if foreground_thread and foreground_thread != current_thread:
+                    attached = bool(self.user32.AttachThreadInput(current_thread, foreground_thread, True))
+                try:
+                    activated = bool(self.user32.SetForegroundWindow(handle))
+                    self.user32.SetActiveWindow(handle)
+                    self.user32.SetFocus(handle)
+                finally:
+                    if attached:
+                        self.user32.AttachThreadInput(current_thread, foreground_thread, False)
+                if activated:
+                    return True
+                if self.user32.GetForegroundWindow() == handle:
+                    return True
+                self.user32.keybd_event(0x12, 0, 0, 0)
+                self.user32.keybd_event(0x12, 0, 2, 0)
+                self.user32.SetForegroundWindow(handle)
+                if self.user32.GetForegroundWindow() == handle:
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.08)
+        return False
 
     def _process_name(self, process_id: int) -> str:
         try:

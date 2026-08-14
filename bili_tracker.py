@@ -26,10 +26,17 @@ import webbrowser
 
 from bilibili_api import user
 
+from config_service import ConfigService as _ConfigService
+
 # ---------------------------------------------------------------------------
 # 路径常量
 # ---------------------------------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
+# 开发环境使用项目根目录；PyInstaller 冻结版使用 EXE 所在目录。
+# 不要把运行时配置写入 _internal，否则打包副本会混入本地日历缓存。
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = BASE_DIR / "config"
 CONFIG_PATH = CONFIG_DIR / "bili_tracker.json"
 
@@ -64,6 +71,7 @@ class GameUpdateEvent:
     ai_type: Optional[str] = None           # AI 判定的子类型（卡池/线下活动/皮肤等）
     ai_subtype: Optional[str] = None        # AI 更精确的子分类
     ai_summary: Optional[str] = None        # AI 摘要（<15字）
+    ai_subjects: list[dict] = field(default_factory=list)  # AI 提取的攻略检索对象
     ai_start: Optional[datetime] = None     # AI 修正的起始时间
     ai_end: Optional[datetime] = None       # AI 修正的结束时间
     calendar_hidden: bool = False           # 软删除：保留缓存，但不参与日历和通知
@@ -726,6 +734,153 @@ class EventParser:
 # ---------------------------------------------------------------------------
 # Task 5: 缓存与同步总控
 # ---------------------------------------------------------------------------
+# --- 官号自动发现（根据游戏库中文名搜索 B站 官号 UID） ---
+
+async def discover_official_account(
+    game_name: str,
+) -> tuple[int, str] | None:
+    """根据游戏中文名自动搜索 B站 官方账号。
+
+    搜索逻辑（按优先级）：
+    1. 取 ``official_verify.type == 1``（蓝 V 官方认证）中粉丝最多者
+    2. 无蓝 V 时取 ``type == 2``（企业认证）中粉丝最多者
+    3. 再无认证时取粉丝最多者
+    4. 全无结果返回 ``None``
+
+    Args:
+        game_name: 游戏中文名，如 ``"鸣潮"``、``"异环"``。
+
+    Returns:
+        ``(uid, 用户名)`` 或 ``None``。
+    """
+    try:
+        from bilibili_api.search import search_by_type, SearchObjectType
+    except ImportError:
+        print("[BiliTracker] bilibili-api-python 未安装，无法自动发现 UID")
+        return None
+
+    try:
+        result = await search_by_type(
+            keyword=game_name,
+            search_type=SearchObjectType.USER,
+            page=1,
+        )
+    except Exception as exc:
+        print(f"[BiliTracker] 搜索“{game_name}”失败: {exc}")
+        return None
+
+    items = result.get("result", [])
+    if isinstance(items, dict):
+        items = items.get("result", [])
+    if not isinstance(items, list) or not items:
+        print(f"[BiliTracker] 搜索“{game_name}”无结果")
+        return None
+
+    # 按认证类型分档
+    tier1: list[tuple[int, str, int]] = []  # type=1 官方认证
+    tier2: list[tuple[int, str, int]] = []  # type=2 企业认证
+    tier3: list[tuple[int, str, int]] = []  # type=0 或无
+
+    for u in items:
+        uid = u.get("mid")
+        uname = u.get("uname", "")
+        fans = u.get("fans", 0) or 0
+        ov = u.get("official_verify") or {}
+        vtype = ov.get("type", -1)
+        if vtype == 1:
+            tier1.append((uid, uname, fans))
+        elif vtype == 2:
+            tier2.append((uid, uname, fans))
+        else:
+            tier3.append((uid, uname, fans))
+
+    # 选最优
+    pick = None
+    if tier1:
+        tier1.sort(key=lambda x: x[2], reverse=True)
+        pick = tier1[0]
+    elif tier2:
+        tier2.sort(key=lambda x: x[2], reverse=True)
+        pick = tier2[0]
+    elif tier3:
+        tier3.sort(key=lambda x: x[2], reverse=True)
+        pick = tier3[0]
+
+    if pick is None:
+        return None
+
+    uid, uname, fans = pick
+    tag = "蓝 V 认证" if pick in tier1 else ("企业认证" if pick in tier2 else "粉丝最多")
+    print(f"[BiliTracker] 自动发现“{game_name}”→ {uname}(UID={uid}, 粉丝={fans}, {tag})")
+    return (uid, uname)
+
+
+async def auto_discover_missing_uids() -> dict[str, dict]:
+    """扫描游戏库，自动发现缺失的 B站 官号 UID。
+
+    读取 ``config/games.json`` 中所有非 ``tracking_only`` 游戏，
+    对尚未配置 UID 的游戏调用 ``discover_official_account()``，
+    发现后写入 ``config/bili_tracker.json``。
+
+    已手动配置 UID 的游戏不受影响。
+    Returns:
+        本次新发现的 ``{game_id: {"uid": ..., "name": ...}}`` 字典。
+    """
+    from config_service import ConfigService
+
+    lib = ConfigService().load_games()
+    candidates = [
+        g for g in lib
+        if g.get("id") and g.get("name") and not g.get("tracking_only")
+    ]
+
+    bili_cfg = ConfigManager.load()
+    existing = ConfigManager.get_configured_games()
+    games_section = bili_cfg.setdefault("games", {})
+
+    discovered: dict[str, dict] = {}
+    for game in candidates:
+        gid = game["id"]
+        gname = game["name"]
+        if gid in existing:
+            continue
+        if gid in games_section and games_section[gid].get("uid") is not None:
+            continue
+
+        print(f"[BiliTracker] 自动发现“{gname}”({gid}) 的 B站 官号…")
+        result = await discover_official_account(gname)
+        if result is None:
+            print(f"[BiliTracker]   → 未找到，保留手动填写")
+            continue
+
+        uid, uname = result
+        games_section[gid] = {"uid": uid, "name": gname}
+        discovered[gid] = {"uid": uid, "name": gname, "uname": uname}
+        await asyncio.sleep(0.5)
+
+    if discovered:
+        ConfigManager.save(bili_cfg)
+        print(f"[BiliTracker] 自动发现完成，新增 {len(discovered)} 个游戏 UID")
+    else:
+        print(f"[BiliTracker] 自动发现完成，无新增")
+
+    return discovered
+
+
+def discover_official_account_sync(game_name: str) -> tuple[int, str] | None:
+    """同步版本的 discover_official_account，适用于非 async 上下文（如 Qt UI）。
+
+    直接调用 ``asyncio.run(discover_official_account(...))``，
+    避免调用方自行处理事件循环。
+    """
+    import asyncio as _asyncio
+    try:
+        return _asyncio.run(discover_official_account(game_name))
+    except Exception as _exc:
+        print(f"[BiliTracker] 同步搜索“{game_name}”异常: {_exc}")
+        return None
+
+
 class BiliTracker:
     """总控入口，组合获取→解析→缓存→推送的全流程"""
 
@@ -735,6 +890,18 @@ class BiliTracker:
         self.config = ConfigManager.load()
         self._new_events: list[GameUpdateEvent] = []
         self.last_ai_status = "idle"
+
+    async def auto_discover_missing(self) -> dict[str, dict]:
+        """自动发现游戏库中尚未配置 B站 UID 的官号（实例方法）。
+
+        遍历 ``config/games.json`` 中非 ``tracking_only`` 的游戏，
+        对尚未在 ``bili_tracker.json`` 中配置 UID 的调用
+        :func:`discover_official_account` 搜索并保存。
+
+        已手动填写 UID 的游戏不受影响。
+        返回本次新发现的 ``{game_id: {"uid": ..., "name": ...}}``。
+        """
+        return await auto_discover_missing_uids()
 
     async def sync(self, push_callback=None, force: bool = False) -> list[GameUpdateEvent]:
         """全量同步：对所有已配置 UID 的游戏执行获取+解析+缓存
@@ -752,7 +919,27 @@ class BiliTracker:
             print("[BiliTracker] 没有配置任何游戏的 UID，跳过同步")
             return []
 
-        # 检查缓存是否过期
+        # 排除已从游戏库删除的游戏（避免无效抓取）
+        try:
+            library_ids = {
+                str(item.get("id", "")).strip()
+                for item in _ConfigService(BASE_DIR).load_all().get("games", [])
+                if str(item.get("id", "")).strip()
+            }
+            # 只要 library_ids 非空就执行过滤；为空时（首次启动）保留原行为
+            if library_ids:
+                filtered = {gid: uid for gid, uid in configured.items() if gid in library_ids}
+                skipped = set(configured) - set(filtered)
+                if skipped:
+                    print(f"[BiliTracker] 跳过已从游戏库删除的游戏：{', '.join(sorted(skipped))}")
+                configured = filtered
+        except Exception:
+            pass
+
+        if not configured:
+            print("[BiliTracker] 游戏库为空或全部已跳过，跳过同步")
+            return []
+
         last_fetch = self.config.get("cache", {}).get("last_fetch")
         if not force and last_fetch:
             try:
@@ -813,6 +1000,7 @@ class BiliTracker:
                     "ai_type": evt.ai_type or old.get("ai_type"),
                     "ai_subtype": evt.ai_subtype or old.get("ai_subtype"),
                     "ai_summary": evt.ai_summary or old.get("ai_summary"),
+                    "ai_subjects": evt.ai_subjects or old.get("ai_subjects", []),
                     "ai_start": evt.ai_start.isoformat() if evt.ai_start else old.get("ai_start"),
                     "ai_end": evt.ai_end.isoformat() if evt.ai_end else old.get("ai_end"),
                     # 用户隐藏事件后，后续同步仍需保留隐藏状态。
@@ -835,6 +1023,13 @@ class BiliTracker:
 
             all_new_events.extend(new_events)
 
+        # 清理已移除游戏的缓存事件（只保留仍在有效配置中的事件数据）
+        valid_ids = set(configured.keys())
+        for stale_id in list(cached_events.keys()):
+            if stale_id not in valid_ids:
+                del cached_events[stale_id]
+                print(f"[BiliTracker] 清理已移除游戏 {stale_id} 的缓存事件")
+
         # 更新缓存时间
         self.config["events"] = cached_events
         if "cache" not in self.config:
@@ -842,15 +1037,59 @@ class BiliTracker:
         self.config["cache"]["last_fetch"] = datetime.now().isoformat(timespec="seconds")
         ConfigManager.save(self.config)
 
+        # AI is part of the normal fetch pipeline when it is enabled in the
+        # control-center settings. The calendar toolbar no longer needs a
+        # separate manual action; a missing key or failed API call never
+        # makes the Bilibili fetch fail.
+        self._auto_ai_enrich(all_new_events)
         self._new_events = all_new_events
         return all_new_events
 
+    def _auto_ai_enrich(self, events: list[GameUpdateEvent]) -> int:
+        """Enrich fetched events automatically when AI analysis is enabled."""
+        try:
+            from ai_analyzer import _get_api_key
+            if not _get_api_key():
+                return 0
+            updated = self.ai_enrich()
+            if not updated or not events:
+                return updated
+
+            # ``ai_enrich`` reloads persisted events. Copy its fields back to
+            # the objects returned by this sync so the current UI and summary
+            # notification can use AI results immediately.
+            enriched = {event.dynamic_id: event for event in self.get_all_events()}
+            for event in events:
+                source = enriched.get(event.dynamic_id)
+                if source is None:
+                    continue
+                for field in ("ai_type", "ai_subtype", "ai_summary", "ai_subjects", "ai_start", "ai_end"):
+                    setattr(event, field, getattr(source, field, None))
+            print(f"[BiliTracker] 自动 AI 精炼完成: {updated} 条")
+            return updated
+        except Exception as exc:
+            print(f"[BiliTracker] 自动 AI 精炼失败，保留原始抓取结果: {exc}")
+            return 0
+
     def get_all_events(self) -> list[GameUpdateEvent]:
-        """获取所有缓存事件（用于日历展示）"""
-        # 从缓存配置加载事件对象
+        """获取所有缓存事件（用于日历展示）
+
+        只返回游戏库中存在的游戏的事件，已从游戏库删除的游戏不显示。
+        """
+        # 从游戏库主配置获取有效游戏 ID 集合
+        library_ids: set[str] = set()
+        try:
+            for item in _ConfigService(BASE_DIR).load_all().get("games", []):
+                gid = str(item.get("id", "")).strip()
+                if gid:
+                    library_ids.add(gid)
+        except Exception:
+            pass
         events: list[GameUpdateEvent] = []
         cached_events = self.config.get("events", {})
         for game_id, data in cached_events.items():
+            if game_id not in library_ids:
+                continue
             game_info = self.config.get("games", {}).get(game_id, {})
             for entry in data.get("events", []):
                 try:
@@ -868,6 +1107,7 @@ class BiliTracker:
                         ai_type=entry.get("ai_type"),
                         ai_subtype=entry.get("ai_subtype"),
                         ai_summary=entry.get("ai_summary"),
+                        ai_subjects=entry.get("ai_subjects") if isinstance(entry.get("ai_subjects"), list) else [],
                         ai_start=self._parse_ai_datetime(entry.get("ai_start")),
                         ai_end=self._parse_ai_datetime(entry.get("ai_end"), end=True),
                         calendar_hidden=bool(entry.get("calendar_hidden", False)),
@@ -960,6 +1200,7 @@ class BiliTracker:
                 evt.ai_type = atype
             evt.ai_subtype = ai_data.get("subtype", "")
             evt.ai_summary = ai_data.get("summary", "")
+            evt.ai_subjects = ai_data.get("subjects", []) if isinstance(ai_data.get("subjects", []), list) else []
             if ai_data.get("start"):
                 evt.ai_start = self._parse_ai_datetime(ai_data.get("start"))
             if ai_data.get("end"):
@@ -982,6 +1223,7 @@ class BiliTracker:
                     entry["ai_type"] = ai_data.get("type") or entry.get("event_type")
                     entry["ai_subtype"] = ai_data.get("subtype", "")
                     entry["ai_summary"] = ai_data.get("summary", "")
+                    entry["ai_subjects"] = ai_data.get("subjects", []) if isinstance(ai_data.get("subjects", []), list) else []
                     entry["ai_start"] = ai_data.get("start") or entry.get("ai_start")
                     entry["ai_end"] = ai_data.get("end") or entry.get("ai_end")
 
@@ -1018,7 +1260,7 @@ class BiliTracker:
     def _has_ai_payload(data: dict) -> bool:
         return any(
             str(data.get(field, "") or "").strip()
-            for field in ("type", "subtype", "summary", "start", "end")
+            for field in ("type", "subtype", "summary", "subjects", "start", "end")
         )
 
     @staticmethod
@@ -1215,9 +1457,6 @@ class CalendarWindow:
         self._date_to_entry = ttk.Entry(toolbar, textvariable=self._date_to_var, width=7)
         self._date_to_entry.pack(side="left", padx=2)
         ttk.Button(toolbar, text="筛选", width=4, command=self._refresh_gantt).pack(side="left", padx=4)
-        self._ai_btn = ttk.Button(toolbar, text="🤖 AI分析", command=self._run_ai_enrich)
-        self._ai_btn.pack(side="left", padx=4)
-
         ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=8)
         self._refresh_btn = ttk.Button(toolbar, text="后台刷新", command=self._bg_refresh)
         self._refresh_btn.pack(side="left", padx=4)
@@ -1703,43 +1942,6 @@ class CalendarWindow:
                 webbrowser.open(match.group(0))
         except Exception:
             pass
-
-    # ----------------------------------------------------------------
-    # 后台刷新
-    # ----------------------------------------------------------------
-    def _run_ai_enrich(self) -> None:
-        """AI 精炼事件后刷新甘特图"""
-        self._ai_btn.configure(state="disabled", text="🤖 AI分析中...")
-        self._status_label.configure(text="AI 正在分析事件...")
-        self.win.update()
-
-        selected = self._game_filter.get()
-        game_id = None
-        if selected != "全部":
-            for gid, info in self.tracker.config.get("games", {}).items():
-                if info.get("name") == selected:
-                    game_id = gid
-                    break
-
-        try:
-            count = self.tracker.ai_enrich(game_id)
-            if count > 0:
-                self._status_label.configure(text=f"AI 精炼完成 {count} 条，刷新甘特图")
-            else:
-                messages = {
-                    "disabled": "AI 未启用或未配置 API Key，未执行分析",
-                    "api_failed": "AI 请求失败，未写入分析结果",
-                    "api_empty": "AI 返回空结果，未标记为已分析",
-                    "no_todo": "当前筛选范围内的事件已有 AI 结果",
-                }
-                self._status_label.configure(text=messages.get(self.tracker.last_ai_status, "AI 未产生有效结果"))
-            self._refresh_gantt()
-        except Exception as exc:
-            import traceback
-            self._status_label.configure(text=f"AI 分析失败: {exc}")
-            traceback.print_exc()
-        finally:
-            self._ai_btn.configure(state="normal", text="🤖 AI分析")
 
     def _bg_refresh(self) -> None:
         """后台同步后刷新"""

@@ -63,9 +63,29 @@ class CalendarNotificationServiceTests(unittest.TestCase):
         ]
         tracker = Tracker(events)
         self.assertIn("2", self.service.push_date_reminders(tracker))
-        self.assertEqual(2, len(self.messages))
-        self.assertIn("没有待发送", self.service.push_date_reminders(tracker))
-        self.assertEqual(2, len(self.messages))
+        self.assertEqual(1, len(self.messages))
+        self.assertIn("已检查", self.service.push_date_reminders(tracker))
+        self.assertEqual(1, len(self.messages))
+
+    def test_date_reminders_wait_until_six_and_run_once_per_day(self):
+        self.now = datetime(2026, 7, 17, 5, 59)
+        tracker = Tracker([Event("game", "before-six", "今日版本", datetime(2026, 7, 17, 10, 0))])
+        self.assertIn("等待每日", self.service.push_date_reminders(tracker))
+        self.assertEqual([], self.messages)
+        self.now = datetime(2026, 7, 17, 6, 0)
+        self.assertIn("1", self.service.push_date_reminders(tracker))
+        self.assertEqual(1, len(self.messages))
+        self.assertIn("已检查", self.service.push_date_reminders(tracker))
+        self.assertEqual(1, len(self.messages))
+
+    def test_date_reminder_skips_event_already_sent_in_ai_summary(self):
+        event = Event("game", "shared", "新版本", datetime(2026, 7, 17, 10, 0))
+        config = self.config.load_all()
+        config["state"]["bili_tracker"] = {"pushed_event_ids": ["shared"]}
+        self.config.save_all(config)
+        self.now = datetime(2026, 7, 17, 6, 0)
+        self.assertIn("没有待发送", self.service.push_date_reminders(Tracker([event])))
+        self.assertEqual(0, len(self.messages))
 
     def test_new_event_summary_is_persistently_deduplicated(self):
         event = Event("game", "new-event", "新版本", datetime(2026, 7, 20, 10, 0))

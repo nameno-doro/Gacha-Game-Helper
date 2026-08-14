@@ -79,6 +79,66 @@ class OnlineImportServiceTests(unittest.TestCase):
         self.assertIn("release_asset_keywords", candidates[0].defaults)
         self.assertIn("post_import_advice", candidates[0].defaults)
 
+    def test_registry_contains_runtime_aware_profiles_for_target_games(self):
+        expected = {
+            "原神": ("genshin", True, ".7z"),
+            "星穹铁道": ("starrail", False, ".7z"),
+            "绝区零": ("zzz", True, ".zip"),
+            "碧蓝航线": ("azurlane", True, ".7z"),
+        }
+        for name, (game_id, release_only, extension) in expected.items():
+            candidates = OnlineImportService().find_candidates(name)
+            self.assertTrue(candidates, name)
+            defaults = candidates[0].defaults
+            self.assertEqual(defaults["id"], game_id)
+            self.assertEqual(defaults["release_only"], release_only)
+            self.assertIn(extension, defaults["release_extensions"])
+
+    def test_import_upgrades_stale_entry_and_seeds_discovery_profiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base_dir = Path(directory)
+            repo_path = base_dir / "auto_mobilegame" / "better-genshin-impact"
+            repo_path.mkdir(parents=True)
+            (repo_path / "BetterGI.exe").write_text("", encoding="utf-8")
+            config_dir = base_dir / "config"
+            config_dir.mkdir()
+            (config_dir / "games.json").write_text(
+                json.dumps([{
+                    "id": "new-game",
+                    "name": "原神",
+                    "path": "C:/old/source",
+                    "daily_order": 4,
+                    "enabled": True,
+                    "tracking_only": False,
+                }], ensure_ascii=False),
+                encoding="utf-8",
+            )
+            service = OnlineImportService(base_dir)
+            candidate = RepositoryCandidate(
+                "babalae/better-genshin-impact",
+                defaults={
+                    "id": "genshin",
+                    "bili_uid": 401742377,
+                    "bili_aliases": ["原神", "Genshin Impact"],
+                    "launch_file": "BetterGI.exe",
+                    "start_type": "gui",
+                    "task_profiles": {"daily": ""},
+                },
+            )
+
+            with patch.object(game_wizard, "clone_repo_with_fallback", return_value=(repo_path, "ok")), \
+                    patch.object(game_wizard, "install_requirements", return_value=(True, "ok")):
+                ok, message = service.import_repository("原神", candidate)
+
+            self.assertTrue(ok, message)
+            config = service.config.load_all()
+            self.assertEqual(len(config["games"]), 1)
+            self.assertEqual(config["games"][0]["id"], "genshin")
+            self.assertEqual(config["games"][0]["launch_file"], "BetterGI.exe")
+            self.assertEqual(config["bili"]["games"]["genshin"]["uid"], 401742377)
+            self.assertEqual(config["bili_codes"]["games"]["genshin"]["official_uid"], 401742377)
+            self.assertIn("Genshin Impact", config["bili_guides"]["games"]["genshin"]["game_aliases"])
+
     def test_import_repository_upgrades_existing_tracking_entry(self):
         with tempfile.TemporaryDirectory() as directory:
             base_dir = Path(directory)
@@ -126,7 +186,9 @@ class OnlineImportServiceTests(unittest.TestCase):
             self.assertEqual(len(games), 1)
             self.assertFalse(games[0]["tracking_only"])
             self.assertTrue(games[0]["enabled"])
-            self.assertEqual(games[0]["launch_file"], "MFAAvalonia.exe")
+            self.assertEqual(games[0]["launch_file"], "")
+            self.assertEqual(games[0]["adapter_id"], "maa")
+            self.assertEqual(games[0]["task_mode"], "unavailable")
             self.assertEqual(games[0]["daily_order"], 3)
 
     def test_registry_import_prefers_release_asset(self):

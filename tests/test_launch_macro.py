@@ -35,6 +35,8 @@ class FakeGame:
     update_exclude: list = field(default_factory=list)
     batch_group: str = ""
     launch_macro: str = ""
+    launch_macro_retries: int = 2
+    launch_macro_retry_delay_sec: float = 3.0
 
 
 class LaunchMacroTests(unittest.TestCase):
@@ -81,7 +83,7 @@ class LaunchMacroTests(unittest.TestCase):
 
     def test_launch_macro_play_failure_returns_failure(self):
         """宏播放失败时返回失败，不继续启动脚本。"""
-        game = FakeGame(launch_macro="macros/nikke/launch.macro", launch_file="main.py")
+        game = FakeGame(launch_macro="macros/nikke/launch.macro", launch_file="main.py", launch_macro_retries=0)
         with patch("process_manager.find_launch_target", return_value=(Path("main.py"), "configured")), \
              patch("process_manager.subprocess.Popen") as popen_mock, \
              patch("process_manager._play_launch_macro", return_value=(False, "前台校验失败")), \
@@ -90,6 +92,69 @@ class LaunchMacroTests(unittest.TestCase):
         self.assertIsNone(proc)
         self.assertIn("启动宏播放失败", msg)
         popen_mock.assert_not_called()
+
+    def test_launch_macro_retries_transient_failure_then_succeeds(self):
+        """平台窗口瞬态失败时自动重试，并在成功后停止。"""
+        game = FakeGame(launch_macro="macros/nikke/launch.macro", launch_file="main.py", pre_launch="launcher.exe")
+        with patch("process_manager._play_launch_macro", side_effect=[
+                (False, "等待平台窗口超时，请确认前置启动命令正确且平台能正常打开"),
+                (True, "启动宏播放完成"),
+             ]) as play_mock, \
+             patch("process_manager.subprocess.Popen") as popen_mock, \
+             patch("process_manager.time.sleep"):
+            ok, msg = process_manager._play_launch_macro_with_retry(
+                Path("launch.macro"), game, game.pre_launch
+            )
+        self.assertTrue(ok)
+        self.assertIn("第 2/3 次尝试成功", msg)
+        self.assertEqual(play_mock.call_count, 2)
+        popen_mock.assert_called_once()
+
+    def test_launch_macro_does_not_retry_configuration_mismatch(self):
+        """分辨率/尺寸等确定性配置错误不应盲目重试。"""
+        game = FakeGame(launch_macro_retries=3)
+        with patch("process_manager._play_launch_macro", return_value=(
+                False, "当前窗口 DPI 与录制环境不一致"
+             )) as play_mock, \
+             patch("process_manager.time.sleep"):
+            ok, msg = process_manager._play_launch_macro_with_retry(
+                Path("launch.macro"), game
+            )
+        self.assertFalse(ok)
+        self.assertEqual(play_mock.call_count, 1)
+        self.assertIn("已尝试 1/4 次", msg)
+
+
+    def test_legacy_explicit_entrypoint_wins_over_recursive_maa_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "interface.json").write_text('{"task": [{"name": "Daily"}]}', encoding="utf-8")
+            (root / "main.py").write_text("print('legacy')", encoding="utf-8")
+            game = FakeGame(path=str(root), launch_file="main.py")
+            game.folder_path = lambda: root
+            fake_proc = MagicMock()
+            with patch("process_manager.subprocess.Popen", return_value=fake_proc) as popen_mock:
+                proc, message = process_manager.launch_script(game)
+
+        self.assertIs(proc, fake_proc)
+        self.assertIn("main.py", str(popen_mock.call_args))
+        self.assertNotIn("Maa GUI", message)
+
+    def test_user_override_wins_even_when_adapter_metadata_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "interface.json").write_text('{"task": [{"name": "Daily"}]}', encoding="utf-8")
+            (root / "main.py").write_text("print('legacy override')", encoding="utf-8")
+            game = FakeGame(path=str(root), launch_file="main.py")
+            game.adapter_id = "maa"
+            game.folder_path = lambda: root
+            fake_proc = MagicMock()
+            with patch("process_manager.subprocess.Popen", return_value=fake_proc) as popen_mock:
+                proc, message = process_manager.launch_script(game)
+
+        self.assertIs(proc, fake_proc)
+        self.assertIn("main.py", str(popen_mock.call_args))
+        self.assertNotIn("启动前检查失败", message)
 
 
 class PlayLaunchMacroTests(unittest.TestCase):

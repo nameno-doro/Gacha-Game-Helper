@@ -9,25 +9,18 @@ import sys
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).parent.resolve()
-DIST_DIR = PROJECT_DIR / "dist" / "Gacha-Game-Helper"
+DIST_DIR = Path(r"E:\gacha_game_helper")
 # 使用唯一临时目录避免与旧构建文件冲突
 import time
 _BUILD_TAG = time.strftime("%Y%m%d-%H%M%S")
 _TEMP_DIR = PROJECT_DIR / "dist" / f".build_{_BUILD_TAG}"
 
-# 获取 maa 包路径（包含原生 DLL）
-_maa_path = subprocess.run(
-    [sys.executable, "-c", "import maa, os; print(os.path.dirname(maa.__file__))"],
-    capture_output=True, text=True, check=True
-).stdout.strip()
-MAA_BIN = Path(_maa_path) / "bin"
-MAA_BIN_GLOB = f"{MAA_BIN}{os.sep}*"
 
 # 清理旧的构建产物（使用 PowerShell 避免权限问题）
 _clean_old = [
     "powershell", "-Command",
     f"Remove-Item -LiteralPath '{PROJECT_DIR / 'build'}' -Recurse -Force -ErrorAction SilentlyContinue;" +
-    f"Remove-Item -LiteralPath '{PROJECT_DIR / 'dist' / 'Gacha-Game-Helper'}' -Recurse -Force -ErrorAction SilentlyContinue"
+    f"Remove-Item -LiteralPath '{DIST_DIR}' -Recurse -Force -ErrorAction SilentlyContinue"
 ]
 subprocess.run(_clean_old, capture_output=True)
 print("[build] 已清理旧构建产物")
@@ -35,14 +28,15 @@ print("[build] 已清理旧构建产物")
 # 收集所有需要打包的 .py 文件作为隐藏导入
 hidden_imports = [
     # 项目主模块
-    "ai_analyzer", "bili_tracker", "calendar_notification_service",
+    "ai_analyzer", "bili_qr_login", "bili_tracker", "calendar_notification_service",
     "config_service", "credential_store", "discovery_service",
     "game_library_service", "game_wizard", "load_monitor",
     "log_scanner", "macro_service", "online_import_service",
     "process_manager", "scheduler", "task_runtime",
+    "script_adapters",
     "tray_service", "ui_entry", "update_checker", "updater",
     "self_updater",
-    "version", "wecom_bot",
+    "version", "wecom_bot", "notification_service",
     # app_ui 子模块
     "app_ui.crash_guard", "app_ui.gantt_timeline",
     "app_ui.setting_cards",
@@ -50,11 +44,6 @@ hidden_imports = [
     "macro_engine.models", "macro_engine.recorder",
     "macro_engine.runtime", "macro_engine.storage",
     "macro_engine.window_guard",
-    # maa 子模块
-    "maa", "maa.agent", "maa.agent.agent_server", "maa.context",
-    "maa.controller", "maa.custom_action", "maa.custom_recognition",
-    "maa.define", "maa.resource", "maa.tasker", "maa.toolkit",
-    "maa.library",
     # 其他可能动态导入的
     "PIL._tkinter_finder",
 ]
@@ -64,7 +53,7 @@ collect_all = [
     "qfluentwidgets",
     "bilibili_api",
     "pystray",
-    "pip",
+    "py7zr",
 ]
 
 # 需要包含的额外数据文件
@@ -72,6 +61,7 @@ datas = [
     (str(PROJECT_DIR / "README.md"), "."),
     (str(PROJECT_DIR / "使用说明.md"), "."),
     (str(PROJECT_DIR / "requirements.txt"), "."),
+    (str(PROJECT_DIR / "default_game_registry.json"), "."),
 ]
 
 # 构建命令
@@ -83,12 +73,13 @@ cmd = [
     "--specpath", str(PROJECT_DIR / "build"),
     "--windowed",  # 无控制台窗口
     "--name", "Gacha-Game-Helper",
+    "--icon", str(PROJECT_DIR / "assets" / "gacha-game-helper.ico"),
     # maa 原生 DLL 作为二进制依赖
-    "--add-binary", f"{MAA_BIN_GLOB};maa/bin",
     # 添加数据文件
 ]
 for src, dst in datas:
     cmd.extend(["--add-data", f"{src};{dst}"])
+cmd.extend(["--add-data", f"{PROJECT_DIR / 'assets'};assets"])
 # 收集完整包
 for pkg in collect_all:
     cmd.extend(["--collect-all", pkg])
@@ -98,7 +89,7 @@ for mod in hidden_imports:
 # 排除不必要的包，减少体积
 excludes = [
     "matplotlib", "scipy", "pandas", "notebook", "jupyter",
-    "setuptools", "hypothesis", "sphinx", "docutils",
+    "setuptools", "pip", "hypothesis", "sphinx", "docutils",
     "tkinter.test", "unittest",
 ]
 for mod in excludes:
@@ -126,7 +117,8 @@ if DIST_DIR.exists():
     ]
     subprocess.run(powershell_del, capture_output=True)
 if _TEMP_DIST.exists():
-    _TEMP_DIST.rename(DIST_DIR)
+    # 临时目录在项目盘，最终目录可能在其他盘，不能使用 Path.rename。
+    shutil.move(str(_TEMP_DIST), str(DIST_DIR))
 print(f"[build] 输出目录: {DIST_DIR}")
 
 # ── 嵌入版本号到 _internal/VERSION ────────────────────
@@ -188,7 +180,7 @@ if _scripts_in_dist.exists():
 # 写一个给朋友看的说明
 readme_note = """\
 =================================
-  Gacha Game Helper - 解压即用版
+  gacha-game-helper - 解压即用版
 =================================
 
 使用方法：

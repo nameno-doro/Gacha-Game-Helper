@@ -32,9 +32,8 @@ class MacroPlayer:
     def start(self, macro: Macro, loop_count: int = 1, speed: float = 1.0, start_pos: tuple[int, int] | None = None) -> tuple[bool, str]:
         if self.running:
             return False, "宏已在运行"
-        info = self.guard.foreground()
-        matched, message = self.guard.matches(info, macro.meta.target)
-        if not matched:
+        info, message = self._ensure_target_foreground(macro.meta.target)
+        if info is None:
             return False, message
         if macro.meta.screen_width and (info.screen_width != macro.meta.screen_width or info.screen_height != macro.meta.screen_height):
             return False, "当前屏幕分辨率与录制环境不一致"
@@ -103,9 +102,8 @@ class MacroPlayer:
                 if self._wait_interruptible(delay_ms / 1000.0):
                     return True
                 previous_time = action.time_ms
-                info = self.guard.foreground()
-                matched, message = self.guard.matches(info, macro.meta.target)
-                if not matched:
+                info, message = self._ensure_target_foreground(macro.meta.target)
+                if info is None:
                     self.error = "已停止：" + message
                     return True
                 self._send(action, macro.meta, (info.window_left, info.window_top))
@@ -114,6 +112,25 @@ class MacroPlayer:
             self.error = f"回放异常: {exc}"
             return True
         return False
+
+    def _ensure_target_foreground(self, signature):
+        """Return the target foreground window, reclaiming focus if needed."""
+        last_message = "未找到前台窗口"
+        for _ in range(4):
+            info = self.guard.foreground()
+            matched, last_message = self.guard.matches(info, signature)
+            if matched and info is not None:
+                return info, last_message
+            handle = self.guard.find_window(signature)
+            if handle:
+                try:
+                    self.guard.bring_to_forefront(handle, retries=3)
+                except TypeError:
+                    self.guard.bring_to_forefront(handle)
+                time.sleep(0.05)
+        info = self.guard.foreground()
+        matched, last_message = self.guard.matches(info, signature)
+        return (info, last_message) if matched and info is not None else (None, last_message)
 
     def _wait_interruptible(self, seconds: float) -> bool:
         """Wait in short slices so ESC and pause work even during a long macro delay."""

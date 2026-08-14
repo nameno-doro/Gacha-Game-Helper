@@ -116,8 +116,13 @@ def scan_increment(game, _baseline: dict) -> list[str]:
         except OSError:
             continue
         base = baseline_sizes.get(str(p), 0)
-        if current_size <= base:
+        # A script may rotate/truncate its log on startup.  In that case the
+        # current file is smaller than the old baseline and the whole new log
+        # must be scanned instead of being silently ignored.
+        if current_size == base:
             continue
+        if current_size < base:
+            base = 0
         # Read only the new bytes
         try:
             with p.open("r", encoding="utf-8", errors="replace") as f:
@@ -153,13 +158,43 @@ def cleanup_baseline(game, _baseline: dict) -> None:
 
 # ok-script 系: "info_set 已失败的任务列表 [...]", "info_set 已跳过的任务列表 [...]"
 #   also "info_set 已完成的任务列表 [...]"
-_OK_FAILED_RE = re.compile(r"info_set\s+已失败的任务列表\s+(.+)")
-_OK_SKIPPED_RE = re.compile(r"info_set\s+已跳过的任务列表\s+(.+)")
-_OK_COMPLETED_RE = re.compile(r"info_set\s+已完成的任务列表\s+(.+)")
+_OK_FAILED_RE = re.compile(
+    r"info_set\s+(?:\u5df2\u5931\u8d25\u7684\u4efb\u52a1\u5217\u8868|\u5931\u8d25\u4efb\u52a1)\s+(.+)"
+)
+_OK_ROUND_FAILED_RE = re.compile(r"\u5931\u8d25\u4efb\u52a1\s*[:\uff1a]\s*(\[.*\])")
+_OK_SKIPPED_RE = re.compile(r"info_set\s+\u5df2\u8df3\u8fc7\u7684\u4efb\u52a1\u5217\u8868\s+(.+)")
+_OK_COMPLETED_RE = re.compile(r"info_set\s+\u5df2\u5b8c\u6210\u7684\u4efb\u52a1\u5217\u8868\s+(.+)")
+# Different ok-script projects use different success markers.  These are
+# business-result markers, not low-level OCR/ERROR diagnostics.
+_OK_SUCCESS_RE = re.compile(
+    r"(?:Successfully Executed Task, Exiting Game and App!|"
+    r"DailyTask:[^\r\n]*(?:\u65e5\u5e38\u5b8c\u6210|\u4efb\u52a1\u5b8c\u6210)|"
+    r"info_set\s+success\s+\[)",
+    re.IGNORECASE,
+)
 # MaaFramework 系: pipeline errors (只匹配 ERR 级别，避免 WRN 级良性警告误报)
 _MAA_FAILED_RE = re.compile(
     r"(?:\[(?:ERR|ERROR)\]|Node\.\w+\.(?:Recognition|NextList)\.Failed"
     r"|fatal exception|access violation)"
+)
+
+# Maa emits both low-level pipeline diagnostics and high-level task results.
+# The former (for example Node.Recognition.Failed while a recovery branch is
+# being tried) is useful in the log panel, but is not a task failure by itself.
+# Only these explicit result records are allowed to affect task status.
+_MAA_TASK_END_RE = re.compile(
+    r"task\s+end:.*?"
+    r"(?:[\"']entry[\"']\s*[:=]\s*[\"']([^\"']+)[\"']|"
+    r"entry\s*[:=]\s*[\"']?([^,}\]\"']+))"
+    r".*?\[ret\s*=\s*(true|false)\]",
+    re.IGNORECASE,
+)
+_MAA_TASK_EVENT_RE = re.compile(
+    r"Tasker\.Task\.(Succeeded|Failed)", re.IGNORECASE
+)
+_MAA_ENTRY_RE = re.compile(
+    r"[\"']entry[\"']\s*[:=]\s*[\"']([^\"']+)[\"']",
+    re.IGNORECASE,
 )
 
 import ast
@@ -168,9 +203,12 @@ import ast
 def _parse_list_str(s: str) -> list[str]:
     """Parse Python-style list repr like ['a', 'b'] or [\"a\", \"b\"]."""
     try:
-        return ast.literal_eval(s)
+        value = ast.literal_eval(s)
+        if isinstance(value, (list, tuple)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        return [str(value).strip()] if str(value).strip() else []
     except (ValueError, SyntaxError):
-        return [s]
+        return [s.strip()] if s.strip() else []
 
 
 def scan_task_summary(game, baseline_sizes: dict | None = None) -> dict:
@@ -199,37 +237,122 @@ def scan_task_summary(game, baseline_sizes: dict | None = None) -> dict:
         "completed": [],
         "failed": [],
         "skipped": [],
+        "diagnostics": [],
+        "has_task_result": False,
+        "family": "",
     }
     # Try ok-script log
     ok_log = folder / "logs" / "ok-script.log"
     if ok_log.exists():
+        result["family"] = "ok-script"
+        saw_task_result = False
+        saw_success_marker = False
         try:
             text = _read_log_increment(ok_log, baseline_sizes)
             for line in text.splitlines():
                 m = _OK_FAILED_RE.search(line)
                 if m:
                     result["failed"] = _parse_list_str(m.group(1))
+                    saw_task_result = True
+                m = _OK_ROUND_FAILED_RE.search(line)
+                if m:
+                    result["failed"] = _parse_list_str(m.group(1))
+                    saw_task_result = True
                 m = _OK_SKIPPED_RE.search(line)
                 if m:
                     result["skipped"] = _parse_list_str(m.group(1))
+                    saw_task_result = True
                 m = _OK_COMPLETED_RE.search(line)
                 if m:
                     result["completed"] = _parse_list_str(m.group(1))
+                    saw_task_result = True
+                if _OK_SUCCESS_RE.search(line):
+                    saw_success_marker = True
+            result["has_task_result"] = saw_task_result
+            if saw_success_marker:
+                result["has_task_result"] = True
         except OSError:
             pass
     # Try MaaFramework logs
     for rel in ("debug/maa.log", "debug/maafw.log"):
         mf_log = folder / rel
         if mf_log.exists():
+            result["family"] = result["family"] or "maa"
             try:
                 text = _read_log_increment(mf_log, baseline_sizes)
-                for line in text.splitlines():
-                    if _MAA_FAILED_RE.search(line):
-                        # Extract task/error name if possible
-                        result["failed"].append(line.strip()[:120])
+                completed, failed, diagnostics = _parse_maa_results(text)
+                result["completed"].extend(completed)
+                result["failed"].extend(failed)
+                result["diagnostics"].extend(diagnostics)
             except OSError:
                 pass
+    # Preserve ordering while avoiding duplicate records when a Maa project
+    # writes the same result to both maa.log and maafw.log.
+    for key in ("completed", "failed", "diagnostics"):
+        result[key] = list(dict.fromkeys(result[key]))[:MAX_ERROR_LINES]
+    result["has_task_result"] = result["has_task_result"] or bool(
+        result["completed"] or result["failed"]
+    )
     return result
+
+
+def _parse_maa_results(text: str) -> tuple[list[str], list[str], list[str]]:
+    """Return high-level Maa successes/failures and low-level diagnostics.
+
+    Maa versions differ in whether the entry name is on the ``task end`` line
+    or in the detail block following ``Tasker.Task.Succeeded/Failed``.  Parse
+    both forms, but deliberately never promote a standalone ``[ERR]`` or
+    ``Node.*.Failed`` line to a failed task.
+    """
+    completed: list[str] = []
+    failed: list[str] = []
+    diagnostics: list[str] = []
+    result_records: list[tuple[str, str]] = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        end_match = _MAA_TASK_END_RE.search(line)
+        if end_match:
+            entry = (end_match.group(1) or end_match.group(2) or "task").strip()
+            status = "succeeded" if end_match.group(3).lower() == "true" else "failed"
+            result_records.append((entry, status))
+            continue
+
+        event_match = _MAA_TASK_EVENT_RE.search(line)
+        if event_match:
+            # The JSON detail is commonly printed on the following lines.
+            window = "\n".join(lines[index:index + 8])
+            entry_match = _MAA_ENTRY_RE.search(window)
+            entry = entry_match.group(1).strip() if entry_match else "task"
+            status = "succeeded" if event_match.group(1).lower() == "succeeded" else "failed"
+            result_records.append((entry, status))
+            continue
+
+        if _MAA_ERROR_RE.search(line):
+            trimmed = line.strip()[:200]
+            if trimmed:
+                diagnostics.append(trimmed)
+
+    # Maa can report a failed attempt for an entry and immediately post the
+    # same entry again as a recovery/retry.  The old parser kept the earlier
+    # failure forever, so a later successful retry made the whole game look
+    # failed.  Only an entry whose final explicit result is failed remains a
+    # business failure; recovered attempts stay available as diagnostics.
+    last_status: dict[str, str] = {}
+    recovered: list[str] = []
+    for entry, status in result_records:
+        if status == "succeeded":
+            completed.append(entry)
+            if last_status.get(entry) == "failed":
+                recovered.append(entry)
+        else:
+            failed.append(entry)
+        last_status[entry] = status
+
+    if recovered:
+        for entry in recovered:
+            diagnostics.append("Maa task recovered after retry: %s" % entry)
+    failed = [entry for entry in failed if last_status.get(entry) == "failed"]
+    return completed, failed, diagnostics
 
 
 def _read_log_increment(log_path: Path, baseline_sizes: dict | None) -> str:
@@ -242,8 +365,10 @@ def _read_log_increment(log_path: Path, baseline_sizes: dict | None) -> str:
     path_str = str(log_path)
     base = baseline_sizes.get(path_str, 0)
     current_size = log_path.stat().st_size
-    if current_size <= base:
+    if current_size == base:
         return ""
+    if current_size < base:
+        base = 0
     with log_path.open("r", encoding="utf-8", errors="replace") as f:
         f.seek(base)
         return f.read(current_size - base)

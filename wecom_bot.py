@@ -1,48 +1,35 @@
-"""WeChat Work (企业微信) bot push notification for automation reports."""
-import json
+"""Backward-compatible notification facade.
+
+Historically this module was the enterprise-WeChat-only sender.  The public
+push functions remain unchanged, while ``_send_markdown`` now dispatches via
+the domestic provider service so existing scheduler call sites automatically
+support multiple configured Chinese channels.
+"""
 import time
-import urllib.request
-import urllib.error
-from credential_store import CredentialStore
+from pathlib import Path
+
+from notification_service import MAX_RETRIES, TIMEOUT_SEC, send_domestic_notification_result
 
 TIMEOUT_SEC = 10
 MAX_RETRIES = 2
+_last_notification_failure = ""
 
 
-def _send_markdown(content: str) -> bool:
-    """Send a markdown message to the WeChat Work bot with retry."""
-    # 截断超长内容（企业微信限制 4096 字节）
-    encoded = content.encode("utf-8")
-    if len(encoded) > 4000:
-        content = content[:3500] + "\n\n> ...（内容已截断）"
-        encoded = content.encode("utf-8")
+def _send_markdown(content: str, attachments: list[str] | None = None) -> bool:
+    """Send Markdown through all configured domestic providers."""
+    global _last_notification_failure
+    result = send_domestic_notification_result(content, attachments=attachments)
+    _last_notification_failure = "; ".join(
+        f"{name}: {reason}" for name, reason in result.failed.items()
+    )
+    if _last_notification_failure:
+        print(f"[WeComBot] notification failure detail: {_last_notification_failure}")
+    return result.ok
 
-    webhook_url = CredentialStore().get_secret("wecom_webhook")
-    if not webhook_url:
-        return False
-    payload = json.dumps({
-        "msgtype": "markdown",
-        "markdown": {"content": content},
-    }, ensure_ascii=False).encode("utf-8")
 
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            req = urllib.request.Request(
-                webhook_url,
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            resp = urllib.request.urlopen(req, timeout=TIMEOUT_SEC)
-            body = json.loads(resp.read().decode("utf-8"))
-            if body.get("errcode") == 0:
-                return True
-            print(f"[WeComBot] API error (attempt {attempt}): {body}")
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, json.JSONDecodeError) as e:
-            print(f"[WeComBot] Network error (attempt {attempt}): {e}")
-            if attempt < MAX_RETRIES:
-                time.sleep(1)
-    return False
+def last_notification_failure() -> str:
+    """Return the latest redacted provider failure for UI diagnostics."""
+    return _last_notification_failure
 
 
 def push_start(total: int, game_list: str) -> bool:
@@ -64,6 +51,51 @@ def push_start(total: int, game_list: str) -> bool:
     )
     ok = _send_markdown(content)
     print(f"[WeComBot] start push {'OK' if ok else 'FAILED'}")
+    return ok
+
+
+def push_start_with_exclusions(
+    total: int,
+    game_list: str,
+    excluded: list[dict[str, str]] | None = None,
+) -> bool:
+    """推送启动通知，包含因版本更新/维护而自动跳过的游戏。
+
+    在 push_start 的基础上追加排除说明段落。
+
+    Args:
+        total: 总游戏数（含排除）。
+        game_list: 实际运行的游戏列表（; 分隔）。
+        excluded: 被排除的游戏列表，每项含 game_name 和 event_title。
+
+    Format:
+        ## 每日游戏自动化日志-2026/7/16 18:30
+        今日游戏脚本待运行 (0/9)
+
+        > 清单如下：
+        > 深空之眼；交错战线；...
+
+        ⚠️ 因版本更新/维护已跳过：
+        > 鸣潮：1.5版本停服维护
+        > 尘白禁区：2.3版本更新
+    """
+    date_str = time.strftime("%Y/%#m/%#d %H:%M")
+    content = (
+        f"## 每日游戏自动化日志-{date_str}\n"
+        f"今日游戏脚本待运行 (0/{total})\n\n"
+        f"> 清单如下：\n"
+        f"> {game_list}\n"
+    )
+    if excluded:
+        skip_lines = "\n".join(
+            f"> {item['game_name']}：{item.get('event_title', '未知事件')}"
+            for item in excluded
+        )
+        content += (
+            f"\n⚠️ 因版本更新/维护已跳过：\n{skip_lines}\n"
+        )
+    ok = _send_markdown(content)
+    print(f"[WeComBot] start_with_exclusions push {'OK' if ok else 'FAILED'}")
     return ok
 
 
@@ -152,6 +184,74 @@ def push_timeout(
         content += f"\n> AI 分析：\n> {ai_diagnosis}\n"
     ok = _send_markdown(content)
     print(f"[WeComBot] timeout push {'OK' if ok else 'FAILED'}")
+    return ok
+
+
+def push_failure(
+    succeeded_games: list[str],
+    total: int,
+    failed_tasks: list[dict] | None = None,
+    timeout_tasks: list[dict] | None = None,
+    ai_diagnosis: str = "",
+    unfinished_tasks: list[dict] | None = None,
+    diagnostic_tasks: list[dict] | None = None,
+) -> bool:
+    """Send one aggregate failure/timeout/unfinished/diagnostic notification."""
+    failed_tasks = list(failed_tasks or [])
+    timeout_tasks = list(timeout_tasks or [])
+    unfinished_tasks = list(unfinished_tasks or [])
+    diagnostic_tasks = list(diagnostic_tasks or [])
+    lines = []
+    screenshot_paths: list[str] = []
+
+    def screenshot_suffix(item: dict) -> str:
+        path = str(item.get("debug_screenshot", "") or "").strip()
+        if not path:
+            return ""
+        if path not in screenshot_paths:
+            screenshot_paths.append(path)
+        return f"; screenshot: {Path(path).name}"
+
+    for item in failed_tasks:
+        name = item.get("game_name", "unknown")
+        task = item.get("task_name", "task")
+        detail = item.get("failed") or item.get("error_lines") or ["process failed"]
+        detail_text = "; ".join(str(value).strip() for value in detail[:3] if str(value).strip())
+        lines.append(f"> {name} / {task}: {detail_text or 'process failed'}{screenshot_suffix(item)}")
+    for item in timeout_tasks:
+        name = item.get("game_name", "unknown")
+        task = item.get("task_name", "task")
+        detail = item.get("failed") or item.get("error_lines") or []
+        detail_text = "; ".join(str(value).strip() for value in detail[:3] if str(value).strip())
+        suffix = f"; log: {detail_text}" if detail_text else ""
+        lines.append(f"> {name} / {task}: timeout{suffix}{screenshot_suffix(item)}")
+    for item in unfinished_tasks:
+        detail = item.get("error_lines") or item.get("diagnostics") or []
+        detail_text = "; ".join(str(value).strip() for value in detail[:3] if str(value).strip())
+        suffix = f"; log: {detail_text}" if detail_text else " (not started)"
+        lines.append(
+            f"> {item.get('game_name', 'unknown')} / {item.get('task_name', 'task')}: "
+            f"not completed{suffix}{screenshot_suffix(item)}"
+        )
+    if not lines:
+        lines.append("> unknown task failure")
+    content = (
+        f"## Daily game script failure report {time.strftime('%Y/%m/%d')}\n"
+        f"Completed: **{len(succeeded_games)}/{total}**\n\n"
+        f"**<font color=\"warning\">Failure, timeout, unfinished, or log anomaly</font>**\n"
+        + "\n".join(lines)
+        + (f"\n\n> AI diagnosis:\n> {ai_diagnosis}" if ai_diagnosis else "")
+    )
+    ok = _send_markdown(content, attachments=screenshot_paths)
+    task_names = [
+        f"{item.get('game_name', 'unknown')}/{item.get('task_name', 'task')}"
+        for item in failed_tasks + timeout_tasks + unfinished_tasks
+    ]
+    print(
+        f"[WeComBot] failure push {'OK' if ok else 'FAILED'} "
+        f"completed={len(succeeded_games)}/{total} "
+        f"items={', '.join(task_names) if task_names else 'none'}"
+    )
     return ok
 
 

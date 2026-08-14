@@ -1,4 +1,4 @@
-"""AI-powered analysis of game script errors using DeepSeek API.
+"""AI-powered analysis using OpenAI-compatible chat-completions APIs.
 
 Provides three analysis functions:
   - analyze_timeout(): Diagnose timeout errors with log context
@@ -8,11 +8,12 @@ Provides three analysis functions:
 Requires an API key saved in Windows Credential Manager.
 If the key is empty or the API call fails, returns an empty string silently.
 
-Uses the same API pattern as MAG-main/tools/llm_translate_ts.py:
-  POST https://api.deepseek.com/v1/chat/completions
-  Model: deepseek-chat
+DeepSeek remains the default.  Other providers can be selected by changing
+the provider/base URL/model in scheduler settings; business-level analysis
+functions below intentionally keep their existing signatures.
 """
 import json
+import re
 import sys as _sys
 import urllib.request
 import urllib.error
@@ -27,35 +28,110 @@ DEFAULT_MODEL = "deepseek-chat"
 API_TIMEOUT_SEC = 20
 CONFIG_DIR = Path(__file__).resolve().parent / "config"
 
+AI_PROVIDER_PRESETS = {
+    "deepseek": {
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+    },
+    "qwen": {
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen-plus",
+        "models": ["qwen-turbo", "qwen-plus", "qwen-max"],
+    },
+    "zhipu": {
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "model": "glm-4-flash",
+        "models": ["glm-4-flash", "glm-4-plus", "glm-4"],
+    },
+    "moonshot": {
+        "base_url": "https://api.moonshot.cn/v1",
+        "model": "moonshot-v1-8k",
+        "models": ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
+    },
+    "siliconflow": {
+        "base_url": "https://api.siliconflow.cn/v1",
+        "model": "Qwen/Qwen2.5-72B-Instruct",
+        "models": [
+            "Qwen/Qwen2.5-7B-Instruct",
+            "Qwen/Qwen2.5-14B-Instruct",
+            "Qwen/Qwen2.5-72B-Instruct",
+        ],
+    },
+    "openai": {
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "models": ["gpt-4o-mini", "gpt-4o"],
+    },
+    "ollama": {
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "llama3.2",
+        "models": ["llama3.2", "qwen2.5"],
+    },
+}
+
+GUIDE_ANALYSIS_PROMPT_VERSION = "generic-guide-v1"
+VIDEO_ANALYSIS_PROMPT_VERSION = "generic-video-v1"
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _get_api_key() -> str:
-    """Read the API key from Windows Credential Manager."""
+def _load_scheduler() -> dict:
+    """Load scheduler settings without exposing secrets in the JSON schema."""
     try:
         from config_service import ConfigService
-        if not ConfigService(Path(__file__).resolve().parent).load_all()["scheduler"].get("ai_enabled", False):
-            return ""
+        return ConfigService(Path(__file__).resolve().parent).load_all().get("scheduler", {})
     except Exception:
+        return {}
+
+
+def _get_provider() -> str:
+    provider = str(_load_scheduler().get("ai_provider", "deepseek")).strip().lower()
+    return provider or "deepseek"
+
+
+def _get_api_key(provider: str | None = None) -> str:
+    """Read the selected provider key from Windows Credential Manager."""
+    scheduler = _load_scheduler()
+    if not scheduler.get("ai_enabled", False):
         return ""
-    return (CredentialStore().get_secret("deepseek_api_key") or "").strip()
+    provider = provider or str(scheduler.get("ai_provider", "deepseek")).strip().lower() or "deepseek"
+    store = CredentialStore()
+    names = [f"ai_api_key_{provider}", f"{provider}_api_key"]
+    # Preserve the pre-provider setting and the legacy migration target.
+    if provider == "deepseek":
+        names.append("deepseek_api_key")
+    for name in names:
+        value = (store.get_secret(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _get_base_url() -> str:
+    scheduler = _load_scheduler()
+    provider = _get_provider()
+    preset = AI_PROVIDER_PRESETS.get(provider, {})
+    # Known providers always use the bundled endpoint preset.  The saved URL
+    # is only a compatibility fallback for an older/custom provider entry.
+    base_url = str(preset.get("base_url", "") or scheduler.get("ai_base_url", "")).strip()
+    if not base_url:
+        base_url = AI_PROVIDER_PRESETS["deepseek"]["base_url"]
+    if base_url.endswith("/chat/completions"):
+        return base_url
+    return base_url.rstrip("/") + "/chat/completions"
 
 
 def _get_model() -> str:
-    """Read ai_model from config/scheduler.json, fall back to deepseek-chat."""
-    try:
-        cfg_path = CONFIG_DIR / "scheduler.json"
-        if cfg_path.exists():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            return cfg.get("ai_model", DEFAULT_MODEL) or DEFAULT_MODEL
-    except Exception:
-        pass
-    return DEFAULT_MODEL
+    """Read selected model, falling back to the selected provider preset."""
+    scheduler = _load_scheduler()
+    preset = AI_PROVIDER_PRESETS.get(_get_provider(), AI_PROVIDER_PRESETS["deepseek"])
+    return str(scheduler.get("ai_model", "") or preset.get("model", DEFAULT_MODEL))
 
 
 def _call_llm(messages: list[dict], max_tokens: int = 800) -> str:
-    """Call DeepSeek chat completions API. Returns response text or empty string."""
+    """Call the selected OpenAI-compatible chat completions endpoint."""
     api_key = _get_api_key()
     if not api_key:
         return ""
@@ -66,7 +142,7 @@ def _call_llm(messages: list[dict], max_tokens: int = 800) -> str:
         "max_tokens": max_tokens,
     }, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
-        DEEPSEEK_API_URL,
+        _get_base_url(),
         data=payload,
         headers={
             "Content-Type": "application/json",
@@ -78,7 +154,7 @@ def _call_llm(messages: list[dict], max_tokens: int = 800) -> str:
         resp = urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC)
         body = json.loads(resp.read().decode("utf-8"))
         return body["choices"][0]["message"]["content"].strip()
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, KeyError, IndexError) as e:
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, KeyError, IndexError, TypeError, json.JSONDecodeError) as e:
         # pythonw.exe 下 sys.stderr 可能为 None，做 None 安全处理
         err = _sys.stderr
         if err is not None:
@@ -88,6 +164,84 @@ def _call_llm(messages: list[dict], max_tokens: int = 800) -> str:
             except Exception:
                 pass
         return ""
+
+
+# ---------------------------------------------------------------------------
+# Guide analysis
+# ---------------------------------------------------------------------------
+
+def analyze_guide(
+    video_title: str,
+    bili_summary: str = "",
+    outline: list[dict] | None = None,
+    transcript: str = "",
+    *,
+    max_tokens: int = 1800,
+) -> str:
+    """Generate a content-adaptive guide analysis from Bilibili material."""
+    if not _get_api_key():
+        return ""
+    outline_text = json.dumps(outline or [], ensure_ascii=False)
+    system_prompt = (
+        "你是游戏攻略编辑，负责把视频内容整理成可靠、易读的攻略分析。"
+        "请先判断视频属于哪类内容，例如角色培养、配队/循环、活动攻略、材料资源、"
+        "新手入门、系统机制、版本更新/抽取规划或其他类型；不要预设某一种游戏或攻略结构。"
+        "只输出视频字幕、B站摘要和提纲中能够支持的内容，相关栏目才输出，不相关栏目直接省略。"
+        "请保留游戏专有名词、角色名、道具名和数值；如果字幕疑似识别错误、名称无法确认、"
+        "或内容是你的归纳推测，请明确标注。不要补写视频没有提及的事实。"
+        "输出 Markdown，建议包含：攻略类型、核心结论、关键信息、按内容生成的步骤/配置/奖励/"
+        "配队/资源/注意事项，以及必要的时间戳参考。最后注明：AI辅助分析，仅供参考，最终以原视频为准。"
+    )
+    user_prompt = (
+        f"视频标题：{video_title or '(未知)'}\n\n"
+        f"B站摘要：\n{bili_summary or '(无)'}\n\n"
+        f"B站分段提纲：\n{outline_text}\n\n"
+        f"完整字幕（仅用于分析，不要原样复述）：\n{transcript or '(无)'}"
+    )
+    result = _call_llm(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        max_tokens=max(800, int(max_tokens)),
+    )
+    return str(result or "").strip()
+
+
+def analyze_video_content(
+    video_title: str,
+    bili_summary: str = "",
+    outline: list[dict] | None = None,
+    transcript: str = "",
+    *,
+    max_tokens: int = 1800,
+) -> str:
+    """Generate a topic-neutral analysis for an arbitrary video."""
+    if not _get_api_key():
+        return ""
+    outline_text = json.dumps(outline or [], ensure_ascii=False)
+    system_prompt = (
+        "你是一个通用的视频内容分析助手，不要预设视频属于任何特定主题、领域或固定结构。"
+        "请仅依据视频标题、B站摘要、分段提纲和字幕整理内容；没有证据的信息不要补写，无法确认的内容要明确标注。"
+        "输出 Markdown，按内容实际情况选择相关栏目，不相关栏目直接省略。"
+        "建议包含：内容主题/类型、核心结论、关键事实或观点、按时间顺序的重点、步骤或方法、争议/限制/待核实信息。"
+        "如果材料中有时间戳，请保留为时间戳参考；如果没有，不要编造时间。"
+        "语言简洁清晰，保留专有名词、数字和原视频的限定条件。最后注明：AI辅助分析，仅供参考，最终以原视频为准。"
+    )
+    user_prompt = (
+        f"视频标题：{video_title or '(未知)'}\n\n"
+        f"B站摘要：\n{bili_summary or '(无)'}\n\n"
+        f"B站分段提纲：\n{outline_text}\n\n"
+        f"完整字幕（仅用于分析，不要原样复述）：\n{transcript or '(无)'}"
+    )
+    result = _call_llm(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        max_tokens=max(800, int(max_tokens)),
+    )
+    return str(result or "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +328,29 @@ def analyze_completion(games_summary: list[dict]) -> str:
     return _call_llm(messages)
 
 
+def analyze_failure_report(outcomes: list[dict]) -> str:
+    """Analyze real task failures/timeouts/unfinished tasks for the aggregate push.
+
+    Low-level Maa diagnostics are intentionally not passed here unless they
+    belong to a task that already has an explicit failed/timeout result.
+    """
+    summaries = []
+    for item in outcomes:
+        status = item.get("status", "failed")
+        failed = list(item.get("failed", []))
+        if status == "timeout":
+            failed.append("timeout: " + (item.get("task_name") or "task"))
+        if not failed:
+            failed = list(item.get("error_lines", []))[:10]
+        summaries.append({
+            "game_name": item.get("game_name", ""),
+            "completed": item.get("completed", []),
+            "failed": failed,
+            "skipped": [],
+        })
+    return analyze_completion(summaries) if summaries else ""
+
+
 def summarize_updates(events_data: list[dict]) -> str:
     """用 AI 对一批游戏更新事件做归类去重+精简摘要，返回 Markdown 推送内容。
 
@@ -251,6 +428,33 @@ def summarize_updates(events_data: list[dict]) -> str:
         {"role": "user", "content": user_prompt},
     ]
     return _call_llm(messages)
+
+
+def _normalize_subjects(value: object) -> list[dict[str, str]]:
+    """Keep AI search subjects generic and safe to pass to guide search."""
+    if not isinstance(value, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in value:
+        if isinstance(item, str):
+            name, kind, rank, evidence, is_up = item.strip(), "", "", "", False
+        elif isinstance(item, dict):
+            name = str(item.get("name", "")).strip()
+            kind = str(item.get("kind", "")).strip()[:24]
+            rank = str(item.get("rank", "")).strip()[:16]
+            evidence = str(item.get("evidence", "")).strip()[:80]
+            is_up = bool(item.get("is_up", False))
+        else:
+            continue
+        name = re.sub(r"\s+", " ", name)
+        if len(name) < 2 or len(name) > 32 or name.lower() in seen:
+            continue
+        if re.search(r"https?://|www\.|^[0-9.]+$", name, re.IGNORECASE):
+            continue
+        seen.add(name.lower())
+        result.append({"name": name, "kind": kind, "rank": rank, "is_up": is_up, "evidence": evidence})
+    return result[:12]
 
 
 def enrich_events(events_data: list[dict], existing_ids: set[str] | None = None) -> dict[str, dict]:
@@ -334,7 +538,8 @@ def enrich_events(events_data: list[dict], existing_ids: set[str] | None = None)
             "返回 JSON 对象，key 为动态的 `[编号]`，每项：\n"
             "```json\n"
             "{\n"
-            '  "1": {"type": "活动", "subtype": "卡池开放", "summary": "夜尽曦光卡池开启", '
+            '  "1": {"type": "活动", "subtype": "卡池开放", "summary": "卡池活动开启", '
+            '"subjects": [{"name": "示例对象", "kind": "featured", "rank": "5星", "is_up": true, "evidence": "原文明确名称"}], '
             '"start": "2026-06-21", "end": "2026-07-05"},\n'
             '  "2": {"type": "活动", "subtype": "游戏内活动", "summary": "夏日奇境活动", '
             '"start": "2026-07-27", "end": ""}\n'
@@ -344,6 +549,10 @@ def enrich_events(events_data: list[dict], existing_ids: set[str] | None = None)
             "- 每条都要分析，不要遗漏\n"
             "- 日期格式用 YYYY-MM-DD，无明确日期则空字符串\n"
             "- 摘要 ≤10 字\n"
+            "- 额外返回 subjects：提取原文中可直接用于攻略检索的具体对象名称。名称可以是角色、武器、干员、卡牌、装备、技能、召唤物或该游戏的其他具体对象，不要预设所有游戏都使用同一种卡池。\n"
+            "- subjects 中每项格式为 {name, kind, rank, is_up, evidence}；kind 和 rank 使用简短自然语言，可为空，不要为了凑字段猜测。is_up 只有在原文明确表示 UP、限定、概率提升或同等主推关系时才为 true。evidence 简述名称在原文中的依据。\n"
+            "- 只返回原文明确出现或能由明确上下文确认的名称；不要把版本号、期数、活动类型、卡池营销标题、时间、服务器、游戏名或‘角色/武器/卡池/活动’等结构词作为 subjects。\n"
+            "- 如果动态只有卡池宣传名，没有明确的可检索对象，subjects 返回空数组；不要把宣传名强行当成角色或武器。\n"
             "- 起止日期是包含首尾日期的自然日范围；只知道开始日期时 end 留空\n"
             "- 如果原文是角色展示/壁纸分享/无意义互动，type 设为\"其他\"，summary 用\"角色展示\"等\n\n"
             f"### 动态列表\n{input_text}"
@@ -372,6 +581,7 @@ def enrich_events(events_data: list[dict], existing_ids: set[str] | None = None)
                                 "type": val.get("type", ""),
                                 "subtype": val.get("subtype", ""),
                                 "summary": val.get("summary", ""),
+                                "subjects": _normalize_subjects(val.get("subjects", [])),
                                 "start": val.get("start", ""),
                                 "end": val.get("end", ""),
                             }

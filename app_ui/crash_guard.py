@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import io
 import os
+import re
 import sys
 import threading
 import traceback
@@ -48,9 +49,10 @@ class _StreamRedirector:
 
     def write(self, text: str) -> int:
         try:
-            self._buffer.write(text)
+            timestamped = _timestamp_log_text(text)
+            self._buffer.write(timestamped)
             if self._log_file is not None:
-                self._log_file.write(text)
+                self._log_file.write(timestamped)
                 self._log_file.flush()
         except Exception:
             pass
@@ -75,6 +77,26 @@ class _StreamRedirector:
 
 _stderr_redirector: _StreamRedirector | None = None
 _stdout_redirector: _StreamRedirector | None = None
+
+_LOG_TIMESTAMP_RE = re.compile(
+    r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\]\s"
+)
+
+
+def _timestamp_log_text(text: str) -> str:
+    """Prefix log lines that do not already carry a full timestamp."""
+    if not text:
+        return text
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    formatted: list[str] = []
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        ending = line[len(content):]
+        if not content or _LOG_TIMESTAMP_RE.match(content):
+            formatted.append(line)
+        else:
+            formatted.append(f"[{stamp}] {content}{ending}")
+    return "".join(formatted)
 
 
 def _record_error(exc_type: type, exc_value: BaseException, exc_tb: Any) -> None:

@@ -199,7 +199,7 @@ def apply_update(zip_path: Path) -> bool:
     batch_lines = [
         "@echo off",
         "chcp 65001 >nul",
-        'title 正在更新 Gacha Game Helper...',
+        'title 正在更新 gacha-game-helper...',
         "",
         ":wait",
         f'tasklist /FI "IMAGENAME eq Gacha-Game-Helper.exe" 2>nul | find /I /N "Gacha-Game-Helper.exe" >nul',

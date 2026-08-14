@@ -24,6 +24,31 @@ class ConfigServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(ConfigService(directory).defaults()["state"]["close_behavior"], "tray")
 
+    def test_game_timeout_override_is_optional_and_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = ConfigService(directory)
+            config = service.defaults()
+            config["games"] = [{"id": "game", "name": "测试", "path": "x", "timeout_minutes": 3}]
+            self.assertTrue(service.validate(config).is_healthy)
+            config["games"][0]["timeout_minutes"] = 0
+            self.assertTrue(service.validate(config).is_healthy)
+            config["games"][0]["timeout_minutes"] = 1441
+            self.assertFalse(service.validate(config).is_healthy)
+            config["games"][0]["timeout_minutes"] = None
+            self.assertTrue(service.validate(config).is_healthy)
+
+    def test_launch_macro_retry_settings_are_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = ConfigService(directory)
+            config = service.defaults()
+            config["games"] = [{"id": "game", "name": "测试", "path": "x"}]
+            self.assertTrue(service.validate(config).is_healthy)
+            config["games"][0]["launch_macro_retries"] = 6
+            self.assertFalse(service.validate(config).is_healthy)
+            config["games"][0]["launch_macro_retries"] = 2
+            config["games"][0]["launch_macro_retry_delay_sec"] = 61
+            self.assertFalse(service.validate(config).is_healthy)
+
     def test_invalid_json_is_quarantined(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

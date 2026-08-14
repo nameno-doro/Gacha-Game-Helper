@@ -13,6 +13,7 @@ venv/
 logs/
 *.log
 launcher.log
+ErrorLog/
 
 # Screenshots & debug
 screenshots/
@@ -53,6 +54,12 @@ macros/
 outputs/
 work/
 auto_mobilegame/
+cache/
+data/
+node_modules/
+tmp/
+tools/
+.mcp.json
 
 # Local Codex and analysis workspace metadata
 .agents/
