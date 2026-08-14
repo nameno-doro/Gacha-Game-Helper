@@ -6,6 +6,7 @@ the domestic provider service so existing scheduler call sites automatically
 support multiple configured Chinese channels.
 """
 import time
+from pathlib import Path
 
 from notification_service import MAX_RETRIES, TIMEOUT_SEC, send_domestic_notification_result
 
@@ -14,10 +15,10 @@ MAX_RETRIES = 2
 _last_notification_failure = ""
 
 
-def _send_markdown(content: str) -> bool:
+def _send_markdown(content: str, attachments: list[str] | None = None) -> bool:
     """Send Markdown through all configured domestic providers."""
     global _last_notification_failure
-    result = send_domestic_notification_result(content)
+    result = send_domestic_notification_result(content, attachments=attachments)
     _last_notification_failure = "; ".join(
         f"{name}: {reason}" for name, reason in result.failed.items()
     )
@@ -201,10 +202,15 @@ def push_failure(
     unfinished_tasks = list(unfinished_tasks or [])
     diagnostic_tasks = list(diagnostic_tasks or [])
     lines = []
+    screenshot_paths: list[str] = []
 
     def screenshot_suffix(item: dict) -> str:
         path = str(item.get("debug_screenshot", "") or "").strip()
-        return f"; screenshot: {path}" if path else ""
+        if not path:
+            return ""
+        if path not in screenshot_paths:
+            screenshot_paths.append(path)
+        return f"; screenshot: {Path(path).name}"
 
     for item in failed_tasks:
         name = item.get("game_name", "unknown")
@@ -236,7 +242,7 @@ def push_failure(
         + "\n".join(lines)
         + (f"\n\n> AI diagnosis:\n> {ai_diagnosis}" if ai_diagnosis else "")
     )
-    ok = _send_markdown(content)
+    ok = _send_markdown(content, attachments=screenshot_paths)
     task_names = [
         f"{item.get('game_name', 'unknown')}/{item.get('task_name', 'task')}"
         for item in failed_tasks + timeout_tasks + unfinished_tasks

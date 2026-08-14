@@ -16,7 +16,7 @@ def test_failure_notification_is_aggregate_and_contains_ai_diagnosis():
             timeout_tasks=[{
                 "game_name": "C",
                 "task_name": "weekly",
-                "debug_screenshot": r"outputs\\debug_screenshots\\2026-08-07\\C_timeout.png",
+            "debug_screenshot": r"outputs\debug_screenshots\2026-08-07\C_timeout.png",
                 "error_lines": ["Node.Combat.Failed", "目标未识别"],
             }],
             unfinished_tasks=[{"game_name": "D", "task_name": "monthly"}],
@@ -38,3 +38,6 @@ def test_failure_notification_is_aggregate_and_contains_ai_diagnosis():
     assert "D / monthly" in content
     assert "not completed (not started)" in content
     assert "重试 Awards" in content
+    assert send.call_args.kwargs["attachments"] == [
+        r"outputs\debug_screenshots\2026-08-07\C_timeout.png"
+    ]

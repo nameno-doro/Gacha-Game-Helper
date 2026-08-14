@@ -1,7 +1,10 @@
+import base64
+import hashlib
 import json
 import tempfile
 import unittest
 import urllib.parse
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import ai_analyzer
@@ -92,6 +95,35 @@ class NotificationProviderTests(unittest.TestCase):
         self.assertIn("invalid webhook", result.failed["wecom"])
         self.assertNotIn("wecom.test", result.failed["wecom"])
 
+    def test_wecom_sends_local_debug_screenshot_as_image_message(self):
+        requests = []
+
+        def opener(request, timeout=0):
+            requests.append(request)
+            return Response({"errcode": 0})
+
+        with tempfile.TemporaryDirectory() as directory:
+            screenshot = Path(directory) / "debug.png"
+            raw = b"\x89PNG\r\n\x1a\nmock-debug-image"
+            screenshot.write_bytes(raw)
+            provider = WeComProvider(
+                MemoryCredentials({"wecom_webhook": "https://wecom.test"}),
+                opener,
+            )
+
+            self.assertTrue(provider.send(NotificationMessage(
+                content="失败报告",
+                attachments=(str(screenshot),),
+            )))
+
+        self.assertEqual(len(requests), 2)
+        markdown_payload = json.loads(requests[0].data.decode("utf-8"))
+        image_payload = json.loads(requests[1].data.decode("utf-8"))
+        self.assertEqual(markdown_payload["msgtype"], "markdown")
+        self.assertEqual(image_payload["msgtype"], "image")
+        self.assertEqual(base64.b64decode(image_payload["image"]["base64"]), raw)
+        self.assertEqual(image_payload["image"]["md5"], hashlib.md5(raw).hexdigest())
+
     def test_legacy_wecom_is_default_and_foreign_channels_are_not_created(self):
         with tempfile.TemporaryDirectory() as directory:
             service = NotificationService(directory)
@@ -121,6 +153,33 @@ class NotificationProviderTests(unittest.TestCase):
         self.assertTrue(provider.send(self.message()))
         smtp_ssl.assert_called_once_with("smtp.qq.com", 465, timeout=10)
         client.login.assert_called_once_with("tester@qq.com", "auth-code")
+
+    @patch("notification_service.smtplib.SMTP_SSL")
+    def test_email_attaches_debug_screenshot(self, smtp_ssl):
+        client = Mock()
+        client.__enter__ = Mock(return_value=client)
+        client.__exit__ = Mock(return_value=False)
+        smtp_ssl.return_value = client
+        # Valid 1x1 PNG so MIMEImage can identify the subtype.
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            screenshot = Path(directory) / "debug.png"
+            screenshot.write_bytes(png)
+            provider = EmailProvider(MemoryCredentials({
+                "email_account": "tester@qq.com",
+                "email_to": "receiver@example.com",
+                "email_authorization_code": "auth-code",
+            }))
+            self.assertTrue(provider.send(NotificationMessage(
+                content="失败报告",
+                attachments=(str(screenshot),),
+            )))
+
+        raw_message = client.sendmail.call_args.args[2]
+        self.assertIn('filename="debug.png"', raw_message)
+        self.assertIn("Content-Type: image/png", raw_message)
 
     @patch("notification_service.smtplib.SMTP")
     def test_email_supports_starttls(self, smtp):

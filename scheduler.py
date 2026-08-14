@@ -393,12 +393,28 @@ class Scheduler:
             return True
 
     def _capture_debug_screenshot(self, rt_or_task, reason: str) -> str:
-        """Capture the desktop before failure/timeout cleanup changes it."""
+        """Foreground the game/emulator, then capture before cleanup changes it."""
         if not self._debug_capture_enabled():
             return ""
         game = getattr(rt_or_task, "game", None)
         if game is None:
             return ""
+        try:
+            foreground_ok, foreground_message = process_manager.bring_game_or_emulator_to_foreground(game)
+        except Exception as exc:
+            foreground_ok, foreground_message = False, f"foreground attempt failed: {exc}"
+        _dbg("debug foreground %s: %s" % (
+            "ok" if foreground_ok else "failed", foreground_message))
+        self._emit_event(
+            "log",
+            game_id=getattr(game, "id", ""),
+            game_name=getattr(game, "name", ""),
+            message="[%s] debug foreground %s: %s" % (
+                getattr(game, "name", ""),
+                "completed" if foreground_ok else "not available",
+                foreground_message,
+            ),
+        )
         path = debug_capture.capture_full_screen(
             getattr(game, "id", "game"),
             getattr(game, "name", ""),

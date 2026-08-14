@@ -33,6 +33,7 @@ class GameLibraryService:
             "default_task", "close_game_after", "keep_pre_launch_after", "tracking_only", "game_process_names",
             "timeout_minutes",
             "concurrent_group", "pre_launch", "stop_pre_launch", "mumu_pre_launch", "exclusive", "github_repo", "update_exclude",
+            "script_version", "script_latest_version", "script_version_status", "script_version_checked_at",
             "enabled", "batch_group", "launch_macro", "launch_macro_retries", "launch_macro_retry_delay_sec",
             "stop_macro", "adapter_id", "package_kind",
             "host_entrypoint", "host_entrypoint_candidates", "interface_path", "task_mode", "runtime_spec",
@@ -42,6 +43,25 @@ class GameLibraryService:
         for key, value in changes.items():
             if key in allowed:
                 game[key] = value
+        self._save(config)
+
+    def update_version_info(self, updates: dict[str, dict[str, Any]]) -> None:
+        """Persist version-check results for multiple games in one atomic save."""
+        config = self.config.load_all()
+        games_by_id = {str(item.get("id", "")): item for item in config["games"]}
+        allowed = {
+            "script_version",
+            "script_latest_version",
+            "script_version_status",
+            "script_version_checked_at",
+        }
+        for game_id, values in updates.items():
+            game = games_by_id.get(str(game_id))
+            if game is None or not isinstance(values, dict):
+                continue
+            for key, value in values.items():
+                if key in allowed:
+                    game[key] = value
         self._save(config)
 
     def move_game(self, game_id: str, direction: int) -> bool:

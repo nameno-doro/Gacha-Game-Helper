@@ -12,6 +12,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import hmac
+import io
 import json
 import re
 import smtplib
@@ -21,6 +22,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from email.header import Header
+from email.mime.image import MIMEImage
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
@@ -51,6 +54,7 @@ class NotificationMessage:
     content: str = ""
     status: str = ""
     ai_summary: str = ""
+    attachments: tuple[str, ...] = ()
 
     def text(self) -> str:
         parts = [part for part in (self.title, self.content) if part]
@@ -159,6 +163,51 @@ class _CredentialProvider:
         return ""
 
 
+def _attachment_paths(message: NotificationMessage) -> list[Path]:
+    """Return existing attachment files once, preserving caller order."""
+    result: list[Path] = []
+    seen: set[str] = set()
+    for value in message.attachments:
+        path = Path(str(value or "")).expanduser()
+        try:
+            key = str(path.resolve()).lower()
+        except OSError:
+            key = str(path).lower()
+        if key in seen or not path.is_file():
+            continue
+        seen.add(key)
+        result.append(path)
+    return result
+
+
+WECOM_MAX_IMAGE_BYTES = 2 * 1024 * 1024
+
+
+def _wecom_image_bytes(path: Path) -> bytes:
+    """Return JPG/PNG bytes that fit the WeCom robot's 2 MiB limit."""
+    raw = path.read_bytes()
+    if len(raw) <= WECOM_MAX_IMAGE_BYTES and path.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+        return raw
+    try:
+        from PIL import Image
+
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+            resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+            for max_dimension in (2560, 2048, 1600, 1280):
+                candidate = image.copy()
+                candidate.thumbnail((max_dimension, max_dimension), resampling)
+                for quality in (88, 78, 68, 58, 48):
+                    buffer = io.BytesIO()
+                    candidate.save(buffer, format="JPEG", quality=quality, optimize=True)
+                    data = buffer.getvalue()
+                    if len(data) <= WECOM_MAX_IMAGE_BYTES:
+                        return data
+    except Exception as exc:
+        raise RuntimeError(f"cannot prepare image {path.name}: {exc}") from exc
+    raise RuntimeError(f"image remains larger than 2 MiB after compression: {path.name}")
+
+
 class WeComProvider(_CredentialProvider):
     name = "wecom"
 
@@ -181,6 +230,25 @@ class WeComProvider(_CredentialProvider):
                 f"企业微信 errcode={result.get('errcode', 'unknown')} "
                 f"errmsg={result.get('errmsg', 'unknown')}"
             )
+        for path in _attachment_paths(message):
+            image = _wecom_image_bytes(path)
+            image_result = _json_request(
+                webhook,
+                {
+                    "msgtype": "image",
+                    "image": {
+                        "base64": base64.b64encode(image).decode("ascii"),
+                        "md5": hashlib.md5(image).hexdigest(),
+                    },
+                },
+                retries=MAX_RETRIES,
+                opener=self.opener,
+            )
+            if image_result.get("errcode") != 0:
+                raise RuntimeError(
+                    f"企业微信图片 errcode={image_result.get('errcode', 'unknown')} "
+                    f"errmsg={image_result.get('errmsg', 'unknown')}"
+                )
         return True
 
 
@@ -312,7 +380,16 @@ class EmailProvider(_CredentialProvider):
             port = 465
         use_ssl = self.secret("smtp_ssl") != "0" and port == 465
         starttls = self.secret("smtp_starttls") == "1" or (not use_ssl and port == 587)
-        msg = MIMEText(message.content or message.text(), "plain", "utf-8")
+        attachments = _attachment_paths(message)
+        if attachments:
+            msg = MIMEMultipart("mixed")
+            msg.attach(MIMEText(message.content or message.text(), "plain", "utf-8"))
+            for path in attachments:
+                part = MIMEImage(path.read_bytes())
+                part.add_header("Content-Disposition", "attachment", filename=path.name)
+                msg.attach(part)
+        else:
+            msg = MIMEText(message.content or message.text(), "plain", "utf-8")
         msg["Subject"] = Header(message.title, "utf-8")
         msg["From"] = account
         msg["To"] = recipient
@@ -411,11 +488,18 @@ def send_domestic_notification_result(
     title: str = "手游脚本通知",
     status: str = "",
     ai_summary: str = "",
+    attachments: Iterable[str] | None = None,
     base_dir: Path | str | None = None,
 ) -> NotificationResult:
     """Send a message and expose provider-level diagnostics to callers."""
     return NotificationService(base_dir).send(
-        NotificationMessage(title=title, content=content, status=status, ai_summary=ai_summary)
+        NotificationMessage(
+            title=title,
+            content=content,
+            status=status,
+            ai_summary=ai_summary,
+            attachments=tuple(str(item) for item in (attachments or ()) if str(item).strip()),
+        )
     )
 
 
@@ -425,6 +509,7 @@ def send_domestic_notification(
     title: str = "手游脚本通知",
     status: str = "",
     ai_summary: str = "",
+    attachments: Iterable[str] | None = None,
     base_dir: Path | str | None = None,
 ) -> bool:
     """Compatibility helper used by the existing WeCom notification module."""
@@ -433,6 +518,7 @@ def send_domestic_notification(
         title=title,
         status=status,
         ai_summary=ai_summary,
+        attachments=attachments,
         base_dir=base_dir,
     )
     if result.failed:

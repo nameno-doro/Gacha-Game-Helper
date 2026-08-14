@@ -28,7 +28,7 @@ print("[build] 已清理旧构建产物")
 # 收集所有需要打包的 .py 文件作为隐藏导入
 hidden_imports = [
     # 项目主模块
-    "ai_analyzer", "bili_tracker", "calendar_notification_service",
+    "ai_analyzer", "bili_qr_login", "bili_tracker", "calendar_notification_service",
     "config_service", "credential_store", "discovery_service",
     "game_library_service", "game_wizard", "load_monitor",
     "log_scanner", "macro_service", "online_import_service",

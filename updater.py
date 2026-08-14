@@ -134,4 +134,8 @@ def update_game(game, github_repo: str, exclude: list[str] = None) -> tuple[bool
     if backup_dir.exists():
         shutil.rmtree(backup_dir)
 
+    normalized_version = str(tag).lstrip("vV")
+    setattr(game, "script_version", normalized_version)
+    setattr(game, "script_latest_version", normalized_version)
+    setattr(game, "script_version_status", "latest")
     return True, f"Updated to {tag}"

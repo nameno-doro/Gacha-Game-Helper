@@ -37,3 +37,20 @@ class GameLibraryServiceTests(unittest.TestCase):
             task_profiles = {"daily": ""}
 
         self.assertEqual(GameLibraryService.resolve_task(Game(), "weekly"), ("daily", True))
+
+    def test_version_info_is_persisted_for_game_library_reload(self):
+        directory, service = self.make_service()
+        with directory:
+            service.update_version_info({
+                "first": {
+                    "script_version": "1.2.0",
+                    "script_latest_version": "1.3.0",
+                    "script_version_status": "outdated",
+                    "script_version_checked_at": "2026-08-15T12:00:00",
+                }
+            })
+            game = service.config.load_all()["games"][0]
+            self.assertEqual(game["script_version"], "1.2.0")
+            self.assertEqual(game["script_latest_version"], "1.3.0")
+            self.assertEqual(game["script_version_status"], "outdated")
+            self.assertEqual(game["script_version_checked_at"], "2026-08-15T12:00:00")

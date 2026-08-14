@@ -25,6 +25,14 @@ from config_service import ConfigService
 from calendar_notification_service import CalendarNotificationService
 from ai_analyzer import AI_PROVIDER_PRESETS
 from app_ui.crash_guard import safe_slot
+from bili_qr_login import (
+    BiliQrLoginCancelled,
+    BiliQrLoginError,
+    BiliQrLoginService,
+    clear_bili_cookies,
+    has_bili_cookies,
+    save_bili_cookies,
+)
 from credential_store import CredentialStore
 from discovery_service import DiscoveryCandidate, DiscoveryService
 import mumu_detector
@@ -153,6 +161,9 @@ class MainWindow(FluentWindow):
     guide_query_finished = Signal(str, object, str)
     guide_titles_ready = Signal()
     manual_launch_finished = Signal(str, bool, str)
+    bili_qr_ready = Signal(bytes)
+    bili_qr_status = Signal(str)
+    bili_qr_finished = Signal(bool, str)
 
     def __init__(self, base_dir: Path, game_factory: type) -> None:
         super().__init__()
@@ -182,6 +193,9 @@ class MainWindow(FluentWindow):
         self._quitting = False
         self._calendar_syncing = False
         self._code_syncing = False
+        self._bili_qr_login_running = False
+        self._bili_qr_cancel_event: threading.Event | None = None
+        self._bili_qr_dialog: QDialog | None = None
         self._theme_loading = True
         # 宏录制前先锁定目标窗口，避免延迟倒计时结束时误抓到总控台或其它窗口。
         self._record_target_handle: int | None = None
@@ -218,6 +232,9 @@ class MainWindow(FluentWindow):
         self.guide_query_finished.connect(self._on_guide_query_finished)
         self.guide_titles_ready.connect(self._reload_local_guide_candidates)
         self.manual_launch_finished.connect(self._on_manual_launch_finished)
+        self.bili_qr_ready.connect(self._on_bili_qr_ready)
+        self.bili_qr_status.connect(self._on_bili_qr_status)
+        self.bili_qr_finished.connect(self._on_bili_qr_finished)
         self.reload_data()
         self.tray_available = self.tray.start()
         self.tray_status_label.setText("托盘状态：可用" if self.tray_available else f"托盘状态：{self.tray.error}")
@@ -932,6 +949,20 @@ class MainWindow(FluentWindow):
         self.bili_codes_interval = QSpinBox(code_discovery_group)
         self.bili_codes_interval.setRange(2000, 60000)
         self.bili_codes_interval.setSuffix(" ms")
+
+        login_controls = QWidget(code_discovery_group)
+        login_controls_layout = QHBoxLayout(login_controls)
+        login_controls_layout.setContentsMargins(0, 0, 0, 0)
+        login_controls_layout.setSpacing(6)
+        self.bili_qr_login_button = PrimaryPushButton("扫码登录", login_controls)
+        self.bili_qr_login_button.clicked.connect(self.start_bili_qr_login)
+        self.bili_clear_login_button = PushButton("清除登录", login_controls)
+        self.bili_clear_login_button.clicked.connect(self.clear_bili_login)
+        login_controls_layout.addWidget(self.bili_qr_login_button)
+        login_controls_layout.addWidget(self.bili_clear_login_button)
+        self.bili_login_status_label = BodyLabel("", code_discovery_group)
+        self.bili_login_status_label.setWordWrap(True)
+
         cookie_fields_panel = QWidget(code_discovery_group)
         cookie_fields_layout = QVBoxLayout(cookie_fields_panel)
         cookie_fields_layout.setContentsMargins(0, 0, 0, 0)
@@ -950,23 +981,31 @@ class MainWindow(FluentWindow):
             )
             cookie_fields_layout.addWidget(card)
             self.bili_cookie_fields[cookie_name] = field
+        manual_cookie_actions = QWidget(cookie_fields_panel)
+        manual_cookie_actions_layout = QHBoxLayout(manual_cookie_actions)
+        manual_cookie_actions_layout.setContentsMargins(8, 4, 8, 4)
+        save_bili_credentials = PrimaryPushButton(FluentIcon.SAVE, "保存手动凭据", manual_cookie_actions)
+        save_bili_credentials.clicked.connect(self.save_bili_credentials)
+        bili_cookie_help = PushButton(FluentIcon.INFO, "获取步骤说明", manual_cookie_actions)
+        bili_cookie_help.clicked.connect(self.show_bili_cookie_help)
+        manual_cookie_actions_layout.addStretch(1)
+        manual_cookie_actions_layout.addWidget(bili_cookie_help)
+        manual_cookie_actions_layout.addWidget(save_bili_credentials)
+        cookie_fields_layout.addWidget(manual_cookie_actions)
         self.bili_cookie_panel = CollapsiblePanel(
-            "B 站登录 Cookie（展开后逐项填写）",
+            "高级手动填写 B 站 Cookie",
             cookie_fields_panel,
             code_discovery_group,
         )
-        save_bili_credentials = PrimaryPushButton(FluentIcon.SAVE, "保存 B 站凭据", code_discovery_group)
-        save_bili_credentials.clicked.connect(self.save_bili_credentials)
-        bili_cookie_help = PushButton(FluentIcon.INFO, "获取步骤说明", code_discovery_group)
-        bili_cookie_help.clicked.connect(self.show_bili_cookie_help)
         code_discovery_group.addSettingCard(self.bili_codes_enabled)
         code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.SEARCH, "搜索页数", "默认 1 页；2～3 页用于可选深度搜索", self.bili_codes_search_pages, code_discovery_group))
         code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.DOCUMENT, "评论页数", "仅在正文命中兑换相关内容后读取评论", self.bili_codes_comment_pages, code_discovery_group))
         code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.DOCUMENT, "评论来源上限", "每次扫描最多读取多少条动态或搜索结果的评论；设为 0 可关闭评论抓取", self.bili_codes_comment_posts, code_discovery_group))
         code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.SYNC, "请求间隔", "请求间隔越短越容易触发 B 站风控", self.bili_codes_interval, code_discovery_group))
+        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.SYNC, "B 站账号登录", "使用手机 B 站扫码确认，Cookie 将自动安全保存", login_controls, code_discovery_group))
+        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "登录状态", "这里只显示是否保存凭据，不会显示 Cookie 内容", self.bili_login_status_label, code_discovery_group))
         code_discovery_group.addSettingCard(self.bili_cookie_panel)
-        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.SAVE, "保存 B 站凭据", "至少填写 SESSDATA；其它字段按需填写后保存", save_bili_credentials, code_discovery_group))
-        code_discovery_group.addSettingCard(ControlSettingCard(FluentIcon.INFO, "Cookie 获取说明", "登录 B 站后从浏览器开发者工具复制 Cookie 值", bili_cookie_help, code_discovery_group))
+        self._refresh_bili_login_status()
         add_settings_section("兑换码抓取", code_discovery_group)
 
         guide_discovery_group = SettingCardGroup("攻略图抓取", self.settings_page)
@@ -1050,6 +1089,10 @@ class MainWindow(FluentWindow):
     def reload_data(self) -> None:
         config = self.service.load_all()
         self.games = sorted((self.game_factory(**item) for item in config["games"]), key=lambda game: game.daily_order)
+        self.version_status = {
+            game.id: self._format_script_version(game)
+            for game in self.games
+        }
         checked_ids = self.library.checked_ids()
         self._loading_games = True
         self.games_table.setRowCount(len(self.games))
@@ -1091,6 +1134,7 @@ class MainWindow(FluentWindow):
         if selected_index >= 0:
             self.record_game_combo.setCurrentIndex(selected_index)
         self.record_game_combo.blockSignals(False)
+
         self._update_record_target_label()
         if self._record_target_game_id and self.record_game_combo.currentData() != self._record_target_game_id:
             self._clear_record_target()
@@ -1128,6 +1172,22 @@ class MainWindow(FluentWindow):
             self._show_game_detail(current_row, self.games_table.currentColumn())
         else:
             self._show_game_detail(-1, 0)
+
+    @staticmethod
+    def _format_script_version(game: object) -> str:
+        """Format persisted script-version metadata for the game-library column."""
+        current = str(getattr(game, "script_version", "") or "").strip()
+        latest = str(getattr(game, "script_latest_version", "") or "").strip()
+        status = str(getattr(game, "script_version_status", "") or "").strip()
+        if status == "outdated":
+            return f"可更新 {current or '?'} -> {latest or '?'}"
+        if status == "latest":
+            return current or latest or "最新"
+        if status == "error":
+            return f"{current}（检查失败）" if current else "检查失败"
+        if status == "skipped":
+            return "-"
+        return current or "-"
 
     def _update_game_group(self, game_id: str, value: str) -> None:
         if self._loading_games:
@@ -2030,16 +2090,26 @@ class MainWindow(FluentWindow):
             self.update_finished.emit(False, str(exc))
 
     def _on_update_check_finished(self, results: list) -> None:
+        checked_at = datetime.now().isoformat(timespec="seconds")
+        persisted: dict[str, dict] = {}
         for game_id, info in results:
             status = info.get("status", "error")
+            values = {
+                "script_version_status": status,
+                "script_version_checked_at": checked_at,
+            }
             if status == "outdated":
-                self.version_status[game_id] = f"可更新 {info.get('local_version', '?')} -> {info.get('latest_version', '?')}"
+                values["script_version"] = str(info.get("local_version", "") or "")
+                values["script_latest_version"] = str(info.get("latest_version", "") or "")
             elif status == "latest":
-                self.version_status[game_id] = info.get("local_version", "最新")
+                current = str(info.get("local_version", "") or info.get("latest_version", "") or "")
+                values["script_version"] = current
+                values["script_latest_version"] = str(info.get("latest_version", "") or current)
             elif status == "skipped":
-                self.version_status[game_id] = "-"
-            else:
-                self.version_status[game_id] = "检查失败"
+                values["script_version"] = ""
+                values["script_latest_version"] = ""
+            persisted[game_id] = values
+        self.library.update_version_info(persisted)
         self.reload_data()
         self._info("更新检查完成", "版本结果已显示在游戏库")
 
@@ -2057,12 +2127,28 @@ class MainWindow(FluentWindow):
         try:
             import updater
             ok, message = updater.update_game(game, game.github_repo, game.update_exclude)
+            if ok:
+                version = str(getattr(game, "script_version", "") or "").strip()
+                if not version:
+                    import update_checker
+                    detected = update_checker.get_local_version(game)
+                    version = "" if detected == "unknown" else str(detected)
+                self.library.update_version_info({
+                    game.id: {
+                        "script_version": version,
+                        "script_latest_version": version,
+                        "script_version_status": "latest",
+                        "script_version_checked_at": datetime.now().isoformat(timespec="seconds"),
+                    }
+                })
             self.update_finished.emit(ok, message)
         except Exception as exc:
             self.update_finished.emit(False, str(exc))
 
     def _on_update_finished(self, ok: bool, message: str) -> None:
         self.log_view.appendPlainText(f"更新：{message}")
+        if ok:
+            self.reload_data()
         self._info("更新完成" if ok else "更新失败", message)
 
     def _show_script_import_advice(
@@ -2753,34 +2839,177 @@ class MainWindow(FluentWindow):
             field.clear()
         self._info("凭据已保存", "敏感值已存入 Windows Credential Manager，不会写入 JSON。")
 
+    def _refresh_bili_login_status(self) -> None:
+        if not hasattr(self, "bili_login_status_label"):
+            return
+        has_login = has_bili_cookies(self.credentials)
+        if has_login:
+            self.bili_login_status_label.setText("已保存 B 站登录凭据")
+        else:
+            self.bili_login_status_label.setText("未登录；公开内容仍会优先匿名访问")
+        self.bili_clear_login_button.setEnabled(has_login)
+
+    @safe_slot
+    def start_bili_qr_login(self) -> None:
+        if self._bili_qr_login_running:
+            if self._bili_qr_dialog is not None:
+                self._bili_qr_dialog.show()
+                self._bili_qr_dialog.raise_()
+                self._bili_qr_dialog.activateWindow()
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("B 站扫码登录")
+        dialog.setModal(True)
+        dialog.setMinimumWidth(360)
+        dialog_layout = QVBoxLayout(dialog)
+        description = QLabel("请使用手机 B 站客户端扫描二维码，并在手机上确认登录。", dialog)
+        description.setWordWrap(True)
+        dialog_layout.addWidget(description)
+
+        self._bili_qr_image_label = QLabel("正在生成二维码…", dialog)
+        self._bili_qr_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._bili_qr_image_label.setFixedSize(280, 280)
+        self._bili_qr_image_label.setStyleSheet(
+            "QLabel { background: white; color: #333; border: 1px solid #d0d0d0; padding: 8px; }"
+        )
+        image_row = QHBoxLayout()
+        image_row.addStretch(1)
+        image_row.addWidget(self._bili_qr_image_label)
+        image_row.addStretch(1)
+        dialog_layout.addLayout(image_row)
+
+        self._bili_qr_status_label = QLabel("正在连接 B 站…", dialog)
+        self._bili_qr_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._bili_qr_status_label.setWordWrap(True)
+        dialog_layout.addWidget(self._bili_qr_status_label)
+        privacy = QLabel("登录凭据只保存到 Windows Credential Manager，不会显示或写入 JSON。", dialog)
+        privacy.setWordWrap(True)
+        dialog_layout.addWidget(privacy)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, parent=dialog)
+        cancel_button = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_button is not None:
+            cancel_button.setText("取消")
+        buttons.rejected.connect(dialog.reject)
+        dialog_layout.addWidget(buttons)
+
+        self._bili_qr_dialog = dialog
+        dialog.finished.connect(lambda _result, current=dialog: self._on_bili_qr_dialog_finished(current))
+        self._bili_qr_cancel_event = threading.Event()
+        self._bili_qr_login_running = True
+        self.bili_qr_login_button.setEnabled(False)
+        threading.Thread(
+            target=self._bili_qr_login_worker,
+            args=(self._bili_qr_cancel_event,),
+            daemon=True,
+            name="bili-qr-login",
+        ).start()
+        dialog.show()
+
+    def _bili_qr_login_worker(self, cancel_event: threading.Event) -> None:
+        try:
+            service = BiliQrLoginService(self.credentials)
+            asyncio.run(service.login(
+                on_qrcode=self.bili_qr_ready.emit,
+                on_status=self.bili_qr_status.emit,
+                cancel_event=cancel_event,
+            ))
+        except BiliQrLoginCancelled:
+            self.bili_qr_finished.emit(False, "")
+        except BiliQrLoginError as exc:
+            self.bili_qr_finished.emit(False, str(exc))
+        except Exception:
+            # Third-party exceptions can contain request details. Keep them
+            # out of the UI and logs because the QR token is also sensitive.
+            self.bili_qr_finished.emit(False, "二维码登录请求失败，请检查网络后重试")
+        else:
+            self.bili_qr_finished.emit(True, "登录成功，凭据已安全保存")
+
+    def _on_bili_qr_ready(self, image_bytes: bytes) -> None:
+        if self._bili_qr_dialog is None or not hasattr(self, "_bili_qr_image_label"):
+            return
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(image_bytes):
+            self._bili_qr_status_label.setText("二维码图片加载失败，请重新生成")
+            return
+        self._bili_qr_image_label.setPixmap(
+            pixmap.scaled(
+                260,
+                260,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+        )
+
+    def _on_bili_qr_status(self, message: str) -> None:
+        if self._bili_qr_dialog is not None and hasattr(self, "_bili_qr_status_label"):
+            self._bili_qr_status_label.setText(message)
+
+    def _on_bili_qr_finished(self, success: bool, message: str) -> None:
+        self._bili_qr_login_running = False
+        self._bili_qr_cancel_event = None
+        self.bili_qr_login_button.setEnabled(True)
+        if success:
+            self._refresh_bili_login_status()
+            dialog = self._bili_qr_dialog
+            if dialog is not None:
+                dialog.accept()
+            self._info("B 站登录成功", message)
+        elif message:
+            if self._bili_qr_dialog is not None and hasattr(self, "_bili_qr_status_label"):
+                self._bili_qr_status_label.setText(message)
+            self._info("B 站扫码登录失败", message)
+
+    def _on_bili_qr_dialog_finished(self, dialog: QDialog) -> None:
+        if dialog is not self._bili_qr_dialog:
+            return
+        if self._bili_qr_login_running and self._bili_qr_cancel_event is not None:
+            self._bili_qr_cancel_event.set()
+        self._bili_qr_dialog = None
+        dialog.deleteLater()
+
+    @safe_slot
+    def clear_bili_login(self) -> None:
+        if QMessageBox.question(
+            self,
+            "清除 B 站登录",
+            "确定要删除本机保存的全部 B 站登录凭据吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if self._bili_qr_cancel_event is not None:
+            self._bili_qr_cancel_event.set()
+        clear_bili_cookies(self.credentials)
+        self._refresh_bili_login_status()
+        self._info("B 站登录已清除", "本机保存的 B 站 Cookie 已删除。")
+
     @safe_slot
     def save_bili_credentials(self) -> None:
-        secret_names = {
-            "SESSDATA": "bili_sessdata",
-            "bili_jct": "bili_jct",
-            "buvid3": "bili_buvid3",
-            "buvid4": "bili_buvid4",
-            "DedeUserID": "bili_dedeuserid",
-            "ac_time_value": "bili_ac_time_value",
+        cookies = {
+            cookie_name: field.text().strip()
+            for cookie_name, field in self.bili_cookie_fields.items()
         }
-        for cookie_name, secret_name in secret_names.items():
-            self.credentials.set_secret(secret_name, self.bili_cookie_fields[cookie_name].text().strip())
+        save_bili_cookies(self.credentials, cookies)
+        for cookie_name in self.bili_cookie_fields:
             self.bili_cookie_fields[cookie_name].clear()
-        # Remove the old combined-cookie secret so clearing the new fields
-        # cannot unexpectedly resurrect stale login state.
-        self.credentials.set_secret("bili_cookie", "")
-        self._info("B 站凭据已保存", "B 站 Cookie 已存入 Windows Credential Manager，不会写入 JSON。")
+        self._refresh_bili_login_status()
+        if cookies.get("SESSDATA"):
+            self._info("B 站凭据已保存", "手动填写的 Cookie 已存入 Windows Credential Manager。")
+        else:
+            self._info("B 站登录已清除", "未填写 SESSDATA，已清除现有 B 站登录凭据。")
 
     def show_bili_cookie_help(self) -> None:
         QMessageBox.information(
             self,
-            "如何获取 B 站 Cookie",
+            "高级手动获取 B 站 Cookie",
+            "推荐优先使用上方的“扫码登录”。仅在扫码不可用时按以下步骤手动填写：\n\n"
             "1. 在浏览器中登录 bilibili.com。\n"
             "2. 按 F12 打开开发者工具，切换到 Network（网络）。\n"
             "3. 刷新 B 站页面，点击任意 bilibili.com 请求。\n"
             "4. 在 Headers → Request Headers → Cookie 中找到对应字段。\n"
             "5. 只复制等号后面的值，分别粘贴到 SESSDATA、bili_jct、buvid3 等字段。\n"
-            "6. 点击“保存 B 站凭据”，再重新扫描兑换码。\n\n"
+            "6. 点击“保存手动凭据”，再重新扫描兑换码。\n\n"
             "Cookie 等同于登录凭证，请勿发送给他人、截图或粘贴到第三方网站。"
         )
 
@@ -4205,6 +4434,8 @@ class MainWindow(FluentWindow):
         # A real application exit must stop the scheduler before the UI
         # process disappears; otherwise its independently spawned Python
         # scripts can remain alive after the controller closes.
+        if self._bili_qr_cancel_event is not None:
+            self._bili_qr_cancel_event.set()
         if self.scheduler.is_running():
             self.scheduler.stop()
             self.scheduler.wait(5.0)

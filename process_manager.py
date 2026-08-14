@@ -42,6 +42,7 @@ MUMU_PROCESS_PREFIXES = ["mumu", "MuMu"]
 # MuMu may recreate this host process briefly after an instance shutdown.
 # Keep it explicit so the final cleanup can rescan after the CLI returns.
 MUMU_RESIDUAL_PROCESS_NAMES = ["MuMuNxMain.exe"]
+MUMU_WINDOW_PROCESS_PREFIXES = ("mumu", "nemu")
 
 DEFAULT_LAUNCH_MACRO_RETRIES = 2
 DEFAULT_LAUNCH_MACRO_RETRY_DELAY_SEC = 3.0
@@ -375,6 +376,120 @@ def parse_mumu_instance(pre_launch: str) -> tuple[int | None, str | None]:
     if cli_path and not cli_path.lower().endswith('.exe'):
         cli_path += '.exe'
     return instance, cli_path
+
+
+def _bring_process_window_to_foreground(
+    process_names: list[str] | tuple[str, ...] = (),
+    *,
+    process_prefixes: tuple[str, ...] = (),
+) -> tuple[bool, str]:
+    """Restore and activate the first matching top-level process window."""
+    try:
+        from macro_engine.window_guard import WindowGuard
+    except Exception as exc:
+        return False, f"window guard unavailable: {exc}"
+
+    exact = {str(name).strip().lower() for name in process_names if str(name).strip()}
+    prefixes = tuple(str(value).strip().lower() for value in process_prefixes if str(value).strip())
+    if not exact and not prefixes:
+        return False, "no foreground process configured"
+
+    guard = WindowGuard()
+    candidates: list[tuple[int, str]] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def enum_proc(handle: int, _lparam: int) -> bool:
+        try:
+            if not guard.user32.IsWindowVisible(handle):
+                return True
+            info = guard.describe(handle)
+            if info is None or info.width <= 0 or info.height <= 0:
+                return True
+            process_name = info.process_name.lower()
+            if process_name in exact or any(process_name.startswith(prefix) for prefix in prefixes):
+                candidates.append((handle, info.process_name))
+        except Exception:
+            pass
+        return True
+
+    try:
+        # EnumWindows follows top-to-bottom Z order, so the first successful
+        # candidate is normally the window the user most recently interacted with.
+        guard.user32.EnumWindows(enum_proc, 0)
+    except Exception as exc:
+        return False, f"window enumeration failed: {exc}"
+
+    for handle, process_name in candidates:
+        if guard.bring_to_forefront(handle, retries=5):
+            time.sleep(0.25)
+            return True, f"foreground window: {process_name}"
+    return False, "matching process has no activatable window"
+
+
+def _show_mumu_instance(instance_index: int, mumu_cli_path: str | None) -> tuple[bool, str]:
+    """Ask MuMu to show the exact configured instance before HWND fallback."""
+    cli_base = mumu_cli_path or shutil.which("mumu-cli.exe") or shutil.which("mumu-cli")
+    if not cli_base:
+        return False, "MuMu CLI not found"
+    candidates = [cli_base]
+    if not cli_base.lower().endswith(".exe"):
+        candidates.append(cli_base + ".exe")
+    last_message = "MuMu show_window failed"
+    for executable in dict.fromkeys(candidates):
+        try:
+            result = subprocess.run(
+                [executable, "control", "-v", str(instance_index), "show_window"],
+                capture_output=True,
+                timeout=8,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode == 0:
+                time.sleep(0.35)
+                return True, f"MuMu instance {instance_index} shown"
+            raw = result.stderr or result.stdout or b""
+            last_message = raw.decode("utf-8", errors="replace").strip() or last_message
+        except Exception as exc:
+            last_message = str(exc)
+    return False, last_message
+
+
+def bring_game_or_emulator_to_foreground(game: object) -> tuple[bool, str]:
+    """Best-effort activation used immediately before failure screenshots.
+
+    MuMu tasks first target the configured VM index through ``show_window``.
+    Desktop games use the configured cleanup process names, which are the
+    only reliable per-game process identities already present in the library.
+    """
+    group = str(getattr(game, "concurrent_group", "") or "").lower()
+    if "mumu" in group:
+        pre_launch = str(
+            getattr(game, "mumu_pre_launch", "")
+            or getattr(game, "pre_launch", "")
+            or ""
+        )
+        instance_index, cli_path = parse_mumu_instance(pre_launch)
+        show_ok = False
+        show_message = "MuMu instance is not configured"
+        if instance_index is not None:
+            show_ok, show_message = _show_mumu_instance(instance_index, cli_path)
+            if show_ok:
+                try:
+                    from macro_engine.window_guard import WindowGuard
+                    info = WindowGuard().foreground()
+                    if info and info.process_name.lower().startswith(MUMU_WINDOW_PROCESS_PREFIXES):
+                        return True, show_message + f"; foreground window: {info.process_name}"
+                except Exception:
+                    pass
+        window_ok, window_message = _bring_process_window_to_foreground(
+            process_prefixes=MUMU_WINDOW_PROCESS_PREFIXES,
+        )
+        if window_ok:
+            return True, show_message + "; " + window_message
+        return show_ok, show_message + "; " + window_message
+
+    process_names = list(getattr(game, "game_process_names", []) or [])
+    return _bring_process_window_to_foreground(process_names)
 
 
 def kill_mumu_instance(instance_index: int, mumu_cli_path: str | None = None) -> list[str]:

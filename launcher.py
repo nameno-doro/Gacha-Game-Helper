@@ -48,6 +48,11 @@ class GameEntry:
     exclusive: bool = False
     github_repo: str = ""
     update_exclude: list = field(default_factory=list)
+    # Persisted script-version metadata shown in the game library.
+    script_version: str = ""
+    script_latest_version: str = ""
+    script_version_status: str = ""
+    script_version_checked_at: str = ""
     batch_group: str = ""
     # Resolved online-import adapter metadata.  All fields are optional so
     # older games.json entries keep the legacy launch behavior.

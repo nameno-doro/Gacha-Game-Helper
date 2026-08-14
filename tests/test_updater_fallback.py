@@ -5,6 +5,7 @@ import unittest
 import urllib.error
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import updater
@@ -35,6 +36,19 @@ class UpdaterFallbackTests(unittest.TestCase):
 
             self.assertTrue(ok)
             self.assertEqual((destination / "file.txt").read_text(encoding="utf-8"), "updated")
+
+    def test_successful_update_exposes_release_version_for_persistence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            game = SimpleNamespace(path=directory)
+            release = {"tag_name": "v2.4.1", "zipball_url": "https://github.com/archive.zip"}
+            with patch.object(updater, "latest_release", return_value=(release, "")), \
+                 patch.object(updater, "download_release", return_value=True):
+                ok, message = updater.update_game(game, "owner/project")
+
+            self.assertTrue(ok, message)
+            self.assertEqual(game.script_version, "2.4.1")
+            self.assertEqual(game.script_latest_version, "2.4.1")
+            self.assertEqual(game.script_version_status, "latest")
 
 
 if __name__ == "__main__":

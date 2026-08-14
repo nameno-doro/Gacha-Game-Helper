@@ -7,11 +7,13 @@ free to replace the storage behind this UI later.
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QEasingCurve, QPropertyAnimation, QRect, QThread, QTimer, Qt, Signal, QUrl
-from PySide6.QtGui import QDesktopServices, QFont, QPixmap
+from PySide6.QtCore import QEvent, QEasingCurve, QMimeData, QPropertyAnimation, QRect, QThread, QTimer, Qt, Signal, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QImage, QPainter, QPixmap, QTextDocument
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFrame,
@@ -86,6 +88,126 @@ def candidate_title(candidate) -> str:
     tags = guide_tags(candidate)
     suffix = " · ".join(tags[:2])
     return f"{subject or '未分类'} {suffix}".strip()
+
+
+def _share_text(candidate, game_name: str, analysis: GuideAnalysis | None) -> str:
+    video_title = str(getattr(candidate, "video_title", "") or candidate_title(candidate)).strip()
+    source_url = str(getattr(candidate, "source_url", "") or "").strip()
+    author = str(getattr(candidate, "author_name", "") or "未知作者").strip()
+    parts = [
+        video_title,
+        f"游戏：{game_name}",
+        f"UP主：{author}",
+    ]
+    if source_url:
+        parts.append(f"原视频：{source_url}")
+    if analysis and analysis.status == "success" and str(analysis.content or "").strip():
+        parts.extend(["", "AI辅助分析（仅供参考，以原视频为准）", str(analysis.content).strip()])
+    return "\n".join(parts)
+
+
+def _share_font_family() -> str:
+    """Ensure a CJK-capable font is available to off-screen image rendering."""
+    installed = set(QFontDatabase.families())
+    for family in ("Microsoft YaHei UI", "Microsoft YaHei", "SimHei"):
+        if family in installed:
+            return family
+    windows_root = Path(os.environ.get("WINDIR", "C:/Windows"))
+    for filename in ("msyh.ttc", "msyhbd.ttc", "simhei.ttf"):
+        font_path = windows_root / "Fonts" / filename
+        if not font_path.is_file():
+            continue
+        font_id = QFontDatabase.addApplicationFont(str(font_path))
+        families = QFontDatabase.applicationFontFamilies(font_id) if font_id >= 0 else []
+        if families:
+            return families[0]
+    return QApplication.font().family()
+
+
+def _build_share_image(candidate, game_name: str, analysis: GuideAnalysis | None, output_path: Path) -> QImage:
+    source_path = Path(str(getattr(candidate, "local_preview_path", "") or ""))
+    source = QImage(str(source_path)) if source_path.is_file() else QImage()
+    if source.isNull():
+        fallback = Path(str(getattr(candidate, "thumbnail_path", "") or ""))
+        source = QImage(str(fallback)) if fallback.is_file() else QImage()
+    if source.isNull():
+        raise ValueError("本地攻略图不存在，无法生成分享图片")
+
+    canvas_width = min(1440, max(960, source.width()))
+    if source.width() != canvas_width:
+        source = source.scaledToWidth(canvas_width, Qt.TransformationMode.SmoothTransformation)
+
+    padding = 48
+    content_width = canvas_width - padding * 2
+    font_family = _share_font_family()
+    title = str(getattr(candidate, "video_title", "") or candidate_title(candidate)).strip()
+    header_markdown = (
+        f"# {title}\n\n"
+        f"**{game_name}**　UP主：{getattr(candidate, 'author_name', '') or '未知作者'}"
+    )
+    header_doc = QTextDocument()
+    header_doc.setDocumentMargin(0)
+    header_doc.setDefaultFont(QFont(font_family, 16))
+    header_doc.setDefaultStyleSheet(
+        "h1{font-size:26px;color:#18202b;margin:0 0 10px 0;}"
+        "p{font-size:15px;color:#596273;margin:0;} strong{color:#1677ff;}"
+    )
+    header_doc.setMarkdown(header_markdown)
+    header_doc.setTextWidth(content_width)
+    header_height = int(header_doc.size().height()) + padding * 2
+
+    analysis_content = ""
+    if analysis and analysis.status == "success":
+        analysis_content = str(analysis.content or "").strip()
+    analysis_doc: QTextDocument | None = None
+    analysis_height = 0
+    if analysis_content:
+        analysis_doc = QTextDocument()
+        analysis_doc.setDocumentMargin(0)
+        analysis_doc.setDefaultFont(QFont(font_family, 16))
+        analysis_doc.setDefaultStyleSheet(
+            "body{font-family:'Microsoft YaHei UI';font-size:16px;color:#26303d;}"
+            "h1,h2,h3{color:#1677ff;margin:18px 0 8px 0;}"
+            "p{margin:0 0 12px 0;} li{margin-bottom:5px;} strong{color:#111827;}"
+        )
+        analysis_doc.setMarkdown("## AI辅助分析\n\n" + analysis_content + "\n\n---\n\n*仅供参考，最终以原视频为准。*")
+        analysis_doc.setTextWidth(content_width)
+        analysis_height = int(analysis_doc.size().height()) + padding * 2
+
+    footer_height = 84
+    total_height = header_height + source.height() + analysis_height + footer_height
+    result = QImage(canvas_width, total_height, QImage.Format.Format_ARGB32)
+    result.fill(QColor("#ffffff"))
+    painter = QPainter(result)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    painter.save()
+    painter.translate(padding, padding)
+    header_doc.drawContents(painter)
+    painter.restore()
+
+    image_y = header_height
+    painter.drawImage(0, image_y, source)
+    next_y = image_y + source.height()
+    if analysis_doc is not None:
+        painter.fillRect(0, next_y, canvas_width, analysis_height, QColor("#f7f9fc"))
+        painter.save()
+        painter.translate(padding, next_y + padding)
+        analysis_doc.drawContents(painter)
+        painter.restore()
+        next_y += analysis_height
+
+    painter.fillRect(0, next_y, canvas_width, footer_height, QColor("#18202b"))
+    painter.setPen(QColor("#d9e1ea"))
+    painter.setFont(QFont(font_family, 12))
+    source_url = str(getattr(candidate, "source_url", "") or "原视频链接不可用")
+    painter.drawText(QRect(padding, next_y + 18, content_width, 50), Qt.TextFlag.TextWordWrap, f"来源：{source_url}")
+    painter.end()
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if not result.save(str(output_path), "PNG"):
+        raise OSError("分享图片保存失败")
+    return result
 
 
 class GuideCard(CardWidget):
@@ -280,6 +402,10 @@ class GuideDetailDialog(QDialog):
         analysis_actions.addWidget(self.reanalysis_button)
         details_layout.addLayout(analysis_actions)
         details_layout.addStretch(1)
+        share_button = PrimaryPushButton("一键分享", details)
+        share_button.setToolTip("生成包含攻略图和现有 AI 分析的分享长图，并复制到剪贴板")
+        share_button.clicked.connect(self._share_guide)
+        details_layout.addWidget(share_button)
         open_local = PushButton(FluentIcon.FOLDER, "打开本地原图", details)
         open_local.clicked.connect(self._open_local_preview)
         details_layout.addWidget(open_local)
@@ -537,6 +663,30 @@ class GuideDetailDialog(QDialog):
             f"发布时间：{published.strftime('%Y-%m-%d %H:%M') if published else '-'}\n"
             f"匹配分数：{float(getattr(self.candidate, 'score', 0) or 0):.1%}\n"
             f"审核状态：{STATUS_LABELS.get(getattr(self.candidate, 'status', ''), getattr(self.candidate, 'status', ''))}"
+        )
+
+    def _share_guide(self) -> None:
+        analysis = self._analysis_result or self.analysis_service.load_cached(self.candidate)
+        if analysis is not None and not (analysis.status == "success" and str(analysis.content or "").strip()):
+            analysis = None
+        candidate_id = str(getattr(self.candidate, "candidate_id", "") or "guide")
+        safe_id = "".join(char for char in candidate_id if char.isalnum() or char in "-_") or "guide"
+        output_path = Path(self.service.base_dir) / "tmp" / "guide_shares" / f"{safe_id}.png"
+        try:
+            image = _build_share_image(self.candidate, self.game_name, analysis, output_path)
+            mime = QMimeData()
+            mime.setImageData(image)
+            mime.setText(_share_text(self.candidate, self.game_name, analysis))
+            mime.setUrls([QUrl.fromLocalFile(str(output_path.resolve()))])
+            QApplication.clipboard().setMimeData(mime)
+        except Exception as exc:
+            QMessageBox.warning(self, "分享失败", str(exc)[:200])
+            return
+        suffix = "，已附带 AI 分析" if analysis is not None else "（当前没有 AI 分析）"
+        QMessageBox.information(
+            self,
+            "已复制分享内容",
+            f"分享长图已复制到剪贴板{suffix}。\n可直接粘贴到聊天软件。\n\n本地文件：{output_path}",
         )
 
     def _render_image(self, available_width: int) -> None:
