@@ -1,7 +1,7 @@
 import asyncio
 import threading
+import unittest
 
-import pytest
 from bilibili_api.login_v2 import QrCodeLoginEvents
 
 from bili_qr_login import (
@@ -75,47 +75,63 @@ class FakeLogin:
         return self.credential
 
 
-def test_qr_login_saves_all_supported_cookie_fields_without_exposing_values():
-    store = MemoryStore()
-    login = FakeLogin([
-        QrCodeLoginEvents.SCAN,
-        QrCodeLoginEvents.CONF,
-        QrCodeLoginEvents.DONE,
-    ])
-    qr_images = []
-    statuses = []
+class BiliQrLoginTests(unittest.TestCase):
+    def test_qr_login_saves_all_supported_cookie_fields_without_exposing_values(self):
+        store = MemoryStore()
+        login = FakeLogin([
+            QrCodeLoginEvents.SCAN,
+            QrCodeLoginEvents.CONF,
+            QrCodeLoginEvents.DONE,
+        ])
+        qr_images = []
+        statuses = []
 
-    result = asyncio.run(BiliQrLoginService(
-        store,
-        login_factory=lambda: login,
-        poll_interval=0,
-    ).login(
-        on_qrcode=qr_images.append,
-        on_status=statuses.append,
-        cancel_event=threading.Event(),
-    ))
+        result = asyncio.run(BiliQrLoginService(
+            store,
+            login_factory=lambda: login,
+            poll_interval=0,
+        ).login(
+            on_qrcode=qr_images.append,
+            on_status=statuses.append,
+            cancel_event=threading.Event(),
+        ))
 
-    assert qr_images == [b"fake-png"]
-    assert set(result.saved_fields) == set(BILI_COOKIE_SECRET_NAMES)
-    assert store.values == {
-        "bili_sessdata": "session-value",
-        "bili_jct": "csrf-value",
-        "bili_buvid3": "device-3",
-        "bili_buvid4": "device-4",
-        "bili_dedeuserid": "12345",
-        "bili_ac_time_value": "refresh-value",
-    }
-    combined_status = " ".join(statuses)
-    assert "session-value" not in combined_status
-    assert "csrf-value" not in combined_status
+        self.assertEqual(qr_images, [b"fake-png"])
+        self.assertEqual(set(result.saved_fields), set(BILI_COOKIE_SECRET_NAMES))
+        self.assertEqual(store.values, {
+            "bili_sessdata": "session-value",
+            "bili_jct": "csrf-value",
+            "bili_buvid3": "device-3",
+            "bili_buvid4": "device-4",
+            "bili_dedeuserid": "12345",
+            "bili_ac_time_value": "refresh-value",
+        })
+        combined_status = " ".join(statuses)
+        self.assertNotIn("session-value", combined_status)
+        self.assertNotIn("csrf-value", combined_status)
 
+    def test_qr_login_rejects_invalid_credential_before_saving(self):
+        store = MemoryStore()
+        login = FakeLogin([QrCodeLoginEvents.DONE], FakeCredential(valid=False))
 
-def test_qr_login_rejects_invalid_credential_before_saving():
-    store = MemoryStore()
-    login = FakeLogin([QrCodeLoginEvents.DONE], FakeCredential(valid=False))
+        with self.assertRaisesRegex(BiliQrLoginError, "凭据无效"):
+            asyncio.run(BiliQrLoginService(
+                store,
+                login_factory=lambda: login,
+                poll_interval=0,
+            ).login(
+                on_qrcode=lambda _image: None,
+                on_status=lambda _message: None,
+                cancel_event=threading.Event(),
+            ))
 
-    with pytest.raises(BiliQrLoginError, match="凭据无效"):
-        asyncio.run(BiliQrLoginService(
+        self.assertEqual(store.values, {"bili_cookie": "legacy-cookie"})
+
+    def test_qr_login_keeps_valid_account_cookies_when_buvid_lookup_fails(self):
+        store = MemoryStore()
+        login = FakeLogin([QrCodeLoginEvents.DONE], FakeCredential(buvid_error=True))
+
+        result = asyncio.run(BiliQrLoginService(
             store,
             login_factory=lambda: login,
             poll_interval=0,
@@ -125,51 +141,36 @@ def test_qr_login_rejects_invalid_credential_before_saving():
             cancel_event=threading.Event(),
         ))
 
-    assert store.values == {"bili_cookie": "legacy-cookie"}
+        self.assertIn("SESSDATA", result.saved_fields)
+        self.assertEqual(store.values["bili_sessdata"], "session-value")
+        self.assertNotIn("bili_buvid3", store.values)
+        self.assertNotIn("bili_buvid4", store.values)
+
+    def test_qr_login_honors_cancellation_before_requesting_qrcode(self):
+        cancelled = threading.Event()
+        cancelled.set()
+
+        with self.assertRaises(BiliQrLoginCancelled):
+            asyncio.run(BiliQrLoginService(
+                MemoryStore(),
+                login_factory=lambda: FakeLogin([]),
+                poll_interval=0,
+            ).login(
+                on_qrcode=lambda _image: None,
+                on_status=lambda _message: None,
+                cancel_event=cancelled,
+            ))
+
+    def test_clear_bili_cookies_removes_current_and_legacy_secrets(self):
+        store = MemoryStore()
+        store.values.update({name: "secret" for name in BILI_COOKIE_SECRET_NAMES.values()})
+
+        self.assertTrue(has_bili_cookies(store))
+        clear_bili_cookies(store)
+
+        self.assertEqual(store.values, {})
+        self.assertFalse(has_bili_cookies(store))
 
 
-def test_qr_login_keeps_valid_account_cookies_when_buvid_lookup_fails():
-    store = MemoryStore()
-    login = FakeLogin([QrCodeLoginEvents.DONE], FakeCredential(buvid_error=True))
-
-    result = asyncio.run(BiliQrLoginService(
-        store,
-        login_factory=lambda: login,
-        poll_interval=0,
-    ).login(
-        on_qrcode=lambda _image: None,
-        on_status=lambda _message: None,
-        cancel_event=threading.Event(),
-    ))
-
-    assert "SESSDATA" in result.saved_fields
-    assert store.values["bili_sessdata"] == "session-value"
-    assert "bili_buvid3" not in store.values
-    assert "bili_buvid4" not in store.values
-
-
-def test_qr_login_honors_cancellation_before_requesting_qrcode():
-    cancelled = threading.Event()
-    cancelled.set()
-
-    with pytest.raises(BiliQrLoginCancelled):
-        asyncio.run(BiliQrLoginService(
-            MemoryStore(),
-            login_factory=lambda: FakeLogin([]),
-            poll_interval=0,
-        ).login(
-            on_qrcode=lambda _image: None,
-            on_status=lambda _message: None,
-            cancel_event=cancelled,
-        ))
-
-
-def test_clear_bili_cookies_removes_current_and_legacy_secrets():
-    store = MemoryStore()
-    store.values.update({name: "secret" for name in BILI_COOKIE_SECRET_NAMES.values()})
-
-    assert has_bili_cookies(store)
-    clear_bili_cookies(store)
-
-    assert store.values == {}
-    assert not has_bili_cookies(store)
+if __name__ == "__main__":
+    unittest.main()
