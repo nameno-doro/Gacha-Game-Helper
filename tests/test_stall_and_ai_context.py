@@ -250,11 +250,19 @@ def test_handle_stuck_task_cleans_game_and_launcher_processes():
 
 
 def test_startup_and_game_launchers_are_in_games_config():
-    """总控台配置里这四个游戏的清理列表必须包含各自的启动器进程。"""
+    """总控台配置里这四个游戏的清理列表必须包含各自的启动器进程。
+
+    config/games.json 是本机配置（被 .gitignore 忽略），CI 上没有这个文件，
+    因此缺文件时跳过：这条断言用于本地防止配置回退。
+    """
     import json
     from pathlib import Path
 
-    data = json.loads((Path("config") / "games.json").read_text(encoding="utf-8"))
+    config_path = Path("config") / "games.json"
+    if not config_path.exists():
+        import pytest
+        pytest.skip("本地配置 config/games.json 不存在（CI 环境）")
+    data = json.loads(config_path.read_text(encoding="utf-8"))
     by_id = {game["id"]: game for game in data}
     expected = {
         "nte": ["HTGame.exe", "NTELauncher.exe", "NTEGame.exe", "NTEBrowser.exe", "NTEWebBooster.exe"],
