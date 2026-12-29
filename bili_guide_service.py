@@ -166,6 +166,99 @@ def _dt(value: Any) -> datetime | None:
         return None
 
 
+# 卡池/抽取类公告的识别关键词。UI 日历联动与服务侧检索共用这一套口径，
+# 避免出现「UI 认为是卡池、服务侧却跳过」这类静默漏触发。
+POOL_KEYWORDS_RE = re.compile(r"卡池|招募|祈愿|唤取|寻访|抽取|召唤|构建|调度")
+
+# 同一事件最多尝试检索几次（含首次）。用尽后放弃，避免失败事件无限重试。
+MAX_TRIGGER_ATTEMPTS = 3
+
+# 检索终态：这些状态不再重试。success/partial 表示已拿到结果；
+# hidden_event/not_triggered/no_start_time/no_search_subjects 表示事件本身不适合检索。
+TRIGGER_TERMINAL_STATUSES = frozenset({
+    "success", "partial", "cache", "hidden_event", "not_triggered",
+    "no_start_time", "no_search_subjects", "disabled", "excluded",
+})
+
+
+def is_pool_event(event: Any) -> bool:
+    """判断事件是否为卡池/抽取类开放公告（UI 与服务侧共用同一口径）。
+
+    - AI 已分类为「卡池开放」的事件直接命中；
+    - 否则要求事件类型为 activity，且标题/正文/摘要命中抽取类关键词，
+      避免把普通活动、皮肤售卖或创作者激励误判成卡池。
+    """
+    if str(_event_field(event, "ai_subtype", "") or "") == "卡池开放":
+        return True
+    if str(_event_field(event, "event_type", "") or "") != "activity":
+        return False
+    text = " ".join(
+        str(_event_field(event, key, "") or "") for key in ("title", "raw_text", "ai_summary")
+    )
+    return bool(POOL_KEYWORDS_RE.search(text))
+
+
+def _candidate_in_trigger(value: dict[str, Any], trigger_id: str) -> bool:
+    """判断一条已存候选是否属于指定 trigger。
+
+    跨 trigger 去重合并后，一条候选的主 ``trigger_id`` 只保留了最先抓到它的
+    那个来源，其余来源记在 ``trigger_ids`` 里。因此这里两个字段都要比对，
+    否则手动搜索与日历触发会互相看不到同一张图。
+    """
+    if not isinstance(value, dict) or not trigger_id:
+        return False
+    if str(value.get("trigger_id", "")) == str(trigger_id):
+        return True
+    known = value.get("trigger_ids")
+    return isinstance(known, list) and any(str(item) == str(trigger_id) for item in known)
+
+
+def should_retry_trigger(status: dict[str, Any] | None, *, max_attempts: int = MAX_TRIGGER_ATTEMPTS) -> tuple[bool, str]:
+    """根据持久化的触发状态判断是否需要（重新）触发检索，并给出可读原因。
+
+    返回 (是否需要触发, 原因)。原因会被写进日历联动日志，替代过去"静默跳过"。
+    """
+    if not isinstance(status, dict) or not status:
+        return True, "首次触发"
+    state = str(status.get("status", "") or "")
+    if not state:
+        return True, "无状态记录"
+    if state in TRIGGER_TERMINAL_STATUSES:
+        return False, f"已完成（{state}）"
+    try:
+        attempts = int(status.get("attempt_count", 0) or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    if attempts >= max_attempts:
+        return False, f"已尝试 {attempts} 次仍未成功（{state}）"
+    return True, f"上次 {state}，第 {attempts + 1} 次尝试"
+
+
+def due_calendar_guide_events(events: Any, today: Any, status_lookup: Any, *, max_attempts: int = MAX_TRIGGER_ATTEMPTS) -> list[tuple[Any, str]]:
+    """挑出「今天开始且尚未完成」的卡池事件，返回 [(事件, 触发原因)]。
+
+    纯函数，便于测试；UI 只负责遍历结果起后台线程。用持久化状态而不是内存标记
+    去重，因此当天较晚才同步入库的事件也能补触发，上次请求失败的事件也能重试。
+    """
+    pending: list[tuple[Any, str]] = []
+    for event in events or []:
+        if bool(_event_field(event, "calendar_hidden", False)):
+            continue
+        if not is_pool_event(event):
+            continue
+        start = _dt(_event_field(event, "ai_start", None) or _event_field(event, "start_time", None))
+        if start is None or start.date() != today:
+            continue
+        trigger_id = str(_event_field(event, "dynamic_id", "") or "")
+        if not trigger_id:
+            continue
+        status = status_lookup(trigger_id) if callable(status_lookup) else {}
+        retry, reason = should_retry_trigger(status, max_attempts=max_attempts)
+        if retry:
+            pending.append((event, reason))
+    return pending
+
+
 @dataclass
 class GuideCandidate:
     candidate_id: str
@@ -201,6 +294,10 @@ class GuideCandidate:
     hidden_reason: str | None = None
     confirmed_counted: bool = False
     updated_at: datetime = field(default_factory=_now)
+    # 曾抓到此图的全部 trigger_id（含主 trigger_id）。同一张图可能被手动搜索和
+    # 日历卡池触发分别命中，跨 trigger 去重后由该列表承载所有来源，避免图库里
+    # 出现多条内容完全相同的候选。
+    trigger_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -414,10 +511,81 @@ class GuideDiscoveryService:
             raw.setdefault("hidden_reason", None)
             raw.setdefault("confirmed_counted", False)
             raw.setdefault("updated_at", raw.get("fetched_at") or _now().isoformat())
+            # 跨 trigger 去重字段：旧索引只有单个 trigger_id，补齐成列表，
+            # 否则 list_candidates 按 trigger 过滤时会漏掉合并后的候选。
+            known_triggers = raw.get("trigger_ids")
+            if not isinstance(known_triggers, list):
+                primary_trigger = str(raw.get("trigger_id", "") or "")
+                raw["trigger_ids"] = [primary_trigger] if primary_trigger else []
+                known_triggers = raw["trigger_ids"]
+                # 只需迁移一次：补完就落盘，避免每次读取都重写索引。
+                changed = True
+            primary_trigger = str(raw.get("trigger_id", "") or "")
+            if primary_trigger and primary_trigger not in known_triggers:
+                known_triggers.append(primary_trigger)
         if int(index.get("schema_version", 1) or 1) != 2:
             index["schema_version"] = 2
             changed = True
+        changed = self._dedupe_candidates(index) or changed
         return index, changed
+
+    def _dedupe_candidates(self, index: dict[str, Any]) -> bool:
+        """把索引里「同游戏 + 同图片」的重复候选合并成一条。
+
+        跨 trigger 去重只在新增候选时生效，历史索引里已经存在的重复条目需要
+        这一步收敛：保留最可信的那条（confirmed > candidate > failed > hidden），
+        其余条目的 trigger_id 收进 ``trigger_ids``、来源与分数取并集，然后删掉
+        重复条目并把指向它的排除记录改指向保留条目。
+
+        Returns:
+            True 表示确实合并了重复条目（调用方据此落盘）。
+        """
+        candidates = index.get("candidates", {})
+        if not isinstance(candidates, dict) or len(candidates) < 2:
+            return False
+        status_rank = {"confirmed": 0, "candidate": 1, "failed": 2, "hidden": 3}
+        merged_ids: dict[str, str] = {}
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for value in candidates.values():
+            if not isinstance(value, dict):
+                continue
+            game_id = str(value.get("game_id", ""))
+            asset_sha = str(value.get("asset_sha256") or "")
+            if not asset_sha:
+                # 没有字节哈希时无法可靠判重，跳过以免误合并不同图片。
+                continue
+            grouped.setdefault(f"{game_id}:{asset_sha}", []).append(value)
+        for group in grouped.values():
+            if len(group) < 2:
+                continue
+            group.sort(key=lambda item: (status_rank.get(str(item.get("status", "")), 9), str(item.get("fetched_at", ""))))
+            keeper = group[0]
+            keep_id = str(keeper.get("candidate_id", ""))
+            keep_triggers = list(keeper.get("trigger_ids", []) or [])
+            if keeper.get("trigger_id") and str(keeper["trigger_id"]) not in keep_triggers:
+                keep_triggers.append(str(keeper["trigger_id"]))
+            for duplicate in group[1:]:
+                duplicate_id = str(duplicate.get("candidate_id", ""))
+                for trigger in [duplicate.get("trigger_id"), *(duplicate.get("trigger_ids") or [])]:
+                    if trigger and str(trigger) not in keep_triggers:
+                        keep_triggers.append(str(trigger))
+                sources = list(keeper.get("source_evidence", []) or [])
+                for source in duplicate.get("source_evidence", []) or [duplicate.get("source_url")]:
+                    if source and source not in sources:
+                        sources.append(source)
+                keeper["source_evidence"] = sources
+                keeper["score"] = max(float(keeper.get("score", 0) or 0), float(duplicate.get("score", 0) or 0))
+                if duplicate_id:
+                    merged_ids[duplicate_id] = keep_id
+            keeper["trigger_ids"] = keep_triggers
+        if not merged_ids:
+            return False
+        for duplicate_id in merged_ids:
+            candidates.pop(duplicate_id, None)
+        for record in index.get("exclusions", {}).values():
+            if isinstance(record, dict) and str(record.get("candidate_id", "")) in merged_ids:
+                record["candidate_id"] = merged_ids[str(record["candidate_id"])]
+        return True
 
     def _read_index(self) -> dict[str, Any]:
         if not self.index_path.exists():
@@ -440,6 +608,62 @@ class GuideDiscoveryService:
     def _write_index(self, value: dict[str, Any]) -> None:
         with self._lock:
             ConfigService._atomic_json_write(self.index_path, value)
+
+    def _record_trigger_status(self, trigger_id: str, status: dict[str, Any]) -> None:
+        """把一次触发的结论持久化到索引索引 triggers，并同步内存状态。
+
+        过去只有走到检索阶段的成功/失败才会落盘，hidden_event/not_triggered/
+        no_start_time/no_search_subjects 只写内存，导致"跳过"完全无痕、UI 无法
+        重试也无法解释。现在所有分支都留痕。
+        """
+        if not trigger_id:
+            return
+        entry = {"last_attempt_at": _now().isoformat()}
+        entry.update(status)
+        index = self._read_index()
+        stored = index.setdefault("triggers", {}).setdefault(str(trigger_id), {})
+        stored.update(entry)
+        self._write_index(index)
+        self.last_status[str(trigger_id)] = dict(stored)
+
+    def get_trigger_status(self, trigger_id: str) -> dict[str, Any]:
+        """读取某个触发（如某个日历事件）最近一次检索状态，供 UI 判断是否重试。"""
+        if not trigger_id:
+            return {}
+        entry = self._read_index().get("triggers", {}).get(str(trigger_id))
+        return dict(entry) if isinstance(entry, dict) else {}
+
+    def is_queued(self, trigger_id: str) -> bool:
+        """该触发是否已在待处理队列中。
+
+        日历联动（周期扫描）与日历同步（入库即入队）是两条触发路径，
+        用这个查询避免同一事件被重复检索、重复消耗 B 站请求。
+        """
+        if not trigger_id:
+            return False
+        for item in self._read_index().get("queue", []):
+            if isinstance(item, dict) and str(item.get("trigger_id", "")) == str(trigger_id):
+                return True
+        return False
+
+    def mark_trigger_attempt(self, trigger_id: str) -> int:
+        """记录一次新的检索尝试并自增 attempt_count，返回自增后的次数。
+
+        计数持久化在索引里，因此重启程序也不会把失败的尝试次数清零。
+        """
+        if not trigger_id:
+            return 0
+        index = self._read_index()
+        stored = index.setdefault("triggers", {}).setdefault(str(trigger_id), {})
+        try:
+            attempts = int(stored.get("attempt_count", 0) or 0) + 1
+        except (TypeError, ValueError):
+            attempts = 1
+        stored["attempt_count"] = attempts
+        stored["last_attempt_at"] = _now().isoformat()
+        self._write_index(index)
+        self.last_status[str(trigger_id)] = dict(stored)
+        return attempts
 
     def reconcile_games(self) -> dict[str, dict[str, Any]]:
         config = self._module_config()
@@ -475,10 +699,15 @@ class GuideDiscoveryService:
 
     # ---- query/event entry points ------------------------------------
     def validate_manual_query(self, game_id: str, subject_query: str) -> tuple[bool, str]:
+        """校验手动攻略查询：游戏须在当前游戏库中，且查询名不能为空。
+
+        这里不设最少字数下限，单字角色名（例如「诀」）同样允许查询；
+        首尾空白与零宽字符会先由 normalize_subject_query 清理，只剩空白才算空输入。
+        """
         library_ids = {str(item.get("id")) for item in self.config.load_all().get("games", []) if isinstance(item, dict)}
         if game_id not in library_ids:
             return False, "请选择当前游戏库中的游戏"
-        if len(normalize_subject_query(subject_query)) < 2:
+        if not normalize_subject_query(subject_query):
             return False, "请输入角色或配队名"
         return True, ""
 
@@ -633,30 +862,28 @@ class GuideDiscoveryService:
         game_id = str(getattr(event, "game_id", "") or (event.get("game_id", "") if isinstance(event, dict) else ""))
         if not event_id or not game_id:
             raise ValueError("事件缺少 game_id 或 dynamic_id")
-        event_type = str(getattr(event, "event_type", "") or (event.get("event_type", "") if isinstance(event, dict) else ""))
-        subtype = str(getattr(event, "ai_subtype", "") or (event.get("ai_subtype", "") if isinstance(event, dict) else ""))
-        title_and_text = " ".join(
-            str(getattr(event, key, "") or (event.get(key, "") if isinstance(event, dict) else ""))
-            for key in ("title", "raw_text", "ai_summary")
-        )
-        if bool(getattr(event, "calendar_hidden", False) if not isinstance(event, dict) else event.get("calendar_hidden", False)):
-            self.last_status[event_id] = {"status": "hidden_event"}
+        hidden = bool(getattr(event, "calendar_hidden", False) if not isinstance(event, dict) else event.get("calendar_hidden", False))
+        # 所有提前返回的分支都会留痕（写进索引 triggers + UI 日志），
+        # 这样 UI 能区分"已经做完"和"该重试"，也不再出现静默跳过。
+        if hidden:
+            self._record_trigger_status(event_id, {"status": "hidden_event", "error_code": "", "error_message": "事件已在日历中隐藏"})
             return self.list_candidates(event_id)
-        if not subtype == "卡池开放" and not (event_type == "activity" and re.search(r"卡池|招募|祈愿|唤取|寻访|抽取|召唤|构建|调度", title_and_text)):
-            self.last_status[event_id] = {"status": "not_triggered"}
+        if not is_pool_event(event):
+            self._record_trigger_status(event_id, {"status": "not_triggered", "error_code": "", "error_message": "不是卡池/抽取类事件"})
             return self.list_candidates(event_id)
         config = self.reconcile_games()
         game_config = config.get(game_id, {})
         start_value = getattr(event, "ai_start", None) or getattr(event, "start_time", None) if not isinstance(event, dict) else event.get("ai_start") or event.get("start_time")
         if _dt(start_value) is None:
-            self.last_status[event_id] = {"status": "no_start_time"}
+            self._record_trigger_status(event_id, {"status": "no_start_time", "error_code": "", "error_message": "事件缺少开始时间"})
             return self.list_candidates(event_id)
         subjects = self.event_subjects(event, game_config)
         if not subjects:
-            self.last_status[event_id] = {
+            self._record_trigger_status(event_id, {
                 "status": "no_search_subjects",
-                "message": "未找到可用于攻略检索的明确对象，跳过泛关键词搜索",
-            }
+                "error_code": "",
+                "error_message": "未找到可用于攻略检索的明确对象，跳过泛关键词搜索",
+            })
             return self.list_candidates(event_id)
         return await self._discover("calendar_event", event_id, game_id, subjects, event=event, gateway=gateway, force_refresh=force_refresh)
 
@@ -1055,29 +1282,83 @@ class GuideDiscoveryService:
         return False
 
     def _merge_candidates(self, candidates: list[GuideCandidate], index: dict[str, Any]) -> None:
+        """把本轮抓到的候选合并进索引，跨 trigger 按图片内容去重。
+
+        过去去重只在同一 ``trigger_id`` 内生效，因此同一张图被手动搜索（
+        manual_query）和日历卡池触发（calendar_event）分别抓到时，会在图库里
+        变成两条内容完全相同的候选。现在按「同游戏 + 同图片内容」判重：
+        ``asset_sha256`` 相同或感知哈希距离 ≤ 6 即视为同一张图，命中后把新
+        trigger 记进 ``trigger_ids``，让两个入口都能看到这条候选。
+        """
         stored = index.setdefault("candidates", {})
         for candidate in candidates:
-            duplicate = None
-            for existing in stored.values():
-                if existing.get("trigger_id") != candidate.trigger_id:
-                    continue
-                if existing.get("candidate_id") == candidate.candidate_id or (candidate.perceptual_hash and existing.get("perceptual_hash") and GuideMediaExtractor.perceptual_distance(candidate.perceptual_hash, existing["perceptual_hash"]) <= 6):
-                    duplicate = existing
-                    break
+            duplicate = self._find_duplicate_candidate(candidate, stored)
             if duplicate is not None:
                 sources = duplicate.setdefault("source_evidence", [])
-                if candidate.source_url not in sources:
+                if candidate.source_url and candidate.source_url not in sources:
                     sources.append(candidate.source_url)
                 duplicate["score"] = max(float(duplicate.get("score", 0)), candidate.score)
+                known_triggers = list(duplicate.get("trigger_ids", []) or [])
+                if duplicate.get("trigger_id") and duplicate["trigger_id"] not in known_triggers:
+                    known_triggers.append(str(duplicate["trigger_id"]))
+                if candidate.trigger_id and candidate.trigger_id not in known_triggers:
+                    known_triggers.append(candidate.trigger_id)
+                duplicate["trigger_ids"] = known_triggers
+                # 合并进来的对象可能是最初被标记 failed 的那条（例如另一入口
+                # 下载失败），拿到新证据后恢复成 candidate，避免图库长期显示
+                # 一个其实已经能用的图。
+                if str(duplicate.get("status", "")) == "failed" and candidate.status == "candidate":
+                    duplicate["status"] = "candidate"
+                    duplicate["failure_reason"] = None
                 continue
-            stored[candidate.candidate_id] = self._candidate_to_dict(candidate)
+            record = self._candidate_to_dict(candidate)
+            record["trigger_ids"] = list(dict.fromkeys(
+                [value for value in [candidate.trigger_id, *candidate.trigger_ids] if value]
+            ))
+            stored[candidate.candidate_id] = record
+
+    @staticmethod
+    def _find_duplicate_candidate(candidate: GuideCandidate, stored: dict[str, Any]) -> dict[str, Any] | None:
+        """在已存候选里找出与 ``candidate`` 指向同一张图的记录。
+
+        判重维度（同一游戏内）：
+        1. ``candidate_id`` 完全相同；
+        2. ``asset_sha256`` 相同 —— 图片字节级一致，最强证据；
+        3. 感知哈希距离 ≤ 6 —— 同一张图被重新压缩/裁剪后仍能识别；
+        4. 都没有哈希时退化为「同 source_id + 同原始图片 URL」。
+        """
+        for existing in stored.values():
+            if not isinstance(existing, dict):
+                continue
+            if str(existing.get("game_id", "")) != candidate.game_id:
+                continue
+            if existing.get("candidate_id") == candidate.candidate_id:
+                return existing
+            if candidate.asset_sha256 and existing.get("asset_sha256") == candidate.asset_sha256:
+                return existing
+            if (
+                candidate.perceptual_hash
+                and existing.get("perceptual_hash")
+                and GuideMediaExtractor.perceptual_distance(candidate.perceptual_hash, str(existing["perceptual_hash"])) <= 6
+            ):
+                return existing
+            if (
+                not candidate.asset_sha256
+                and not candidate.perceptual_hash
+                and existing.get("source_id") == candidate.source_id
+                and existing.get("original_image_url") == candidate.original_image_url
+            ):
+                return existing
+        return None
 
     # ---- local operations --------------------------------------------
     def list_candidates(self, trigger_id: str | None = None, *, include_hidden: bool = False) -> list[GuideCandidate]:
         output: list[GuideCandidate] = []
         for value in self._read_index().get("candidates", {}).values():
             candidate = self._candidate_from_dict(value)
-            if trigger_id and candidate.trigger_id != trigger_id:
+            # 跨 trigger 合并后，一条候选可能同时属于多个 trigger；
+            # 任一 trigger 命中即应返回，否则另一个入口会看不到已抓到的图。
+            if trigger_id and not _candidate_in_trigger(value, trigger_id):
                 continue
             if not include_hidden and candidate.status == "hidden":
                 continue
@@ -1429,6 +1710,12 @@ class GuideDiscoveryService:
 
     @staticmethod
     def _candidate_from_dict(value: dict[str, Any]) -> GuideCandidate:
+        # trigger_ids 是跨 trigger 去重后新增的字段；旧索引没有它，退化成
+        # 只含主 trigger_id 的单元素列表，保持向后兼容。
+        known_triggers = [str(item) for item in (value.get("trigger_ids") or []) if str(item).strip()]
+        primary_trigger = str(value.get("trigger_id", "") or "")
+        if not known_triggers and primary_trigger:
+            known_triggers = [primary_trigger]
         return GuideCandidate(
             candidate_id=str(value.get("candidate_id", "")),
             trigger_type=str(value.get("trigger_type", "")),
@@ -1463,6 +1750,7 @@ class GuideDiscoveryService:
             hidden_reason=value.get("hidden_reason"),
             confirmed_counted=bool(value.get("confirmed_counted", False)),
             updated_at=_dt(value.get("updated_at")) or _now(),
+            trigger_ids=known_triggers,
         )
 
     @staticmethod

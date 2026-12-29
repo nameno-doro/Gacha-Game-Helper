@@ -4,18 +4,89 @@ on:
   push:
     branches: [main, "codex-*"]
   pull_request:
+  # 夜间跑 slow 标记测试（方案 2.5 第 4 条）
+  schedule:
+    - cron: "0 18 * * *"  # UTC 18:00 = 北京时间次日 02:00
 
+# 覆盖率报告需要在 job 之间传递，统一用上传 artifact 而不是依赖服务。
 jobs:
-  unittest:
+  test:
+    name: pytest (L1 + L2 + L3)
     runs-on: windows-latest
+    env:
+      # 方案 2.4：GUI 测试强制 offscreen，CI 无显示器。
+      QT_QPA_PLATFORM: offscreen
+      # 统一 UTF-8，避免中文断言在 GBK 控制台出现乱码失败。
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install runtime dependencies
         run: python -m pip install -r requirements.txt
-      - name: Run tests
-        run: python -m unittest discover -s tests -v
+
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      # P0 验收标准：收集必须 0 error。
+      - name: Collect tests (must have zero errors)
+        run: python -m pytest --collect-only -q
+
+      # P1 + P2：单元 + 集成测试。用 xdist 之外的默认串行保证确定性。
+      - name: Run unit and integration tests
+        run: >
+          python -m pytest
+          -m "not slow"
+          -q
+          --cov=. --cov-report=term-missing --cov-report=xml --cov-report=html
+          --cov-config=.coveragerc
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage.xml
+            htmlcov/
+          retention-days: 14
+
+  nightly:
+    name: pytest (slow / 夜间)
+    # 仅在定时任务时运行 slow 测试，PR 里跳过以节省时间。
+    if: github.event_name == 'schedule'
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-dev.txt
+
+      - name: Run slow tests
+        run: python -m pytest -m "slow" -q

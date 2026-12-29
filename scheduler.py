@@ -32,6 +32,19 @@ def effective_timeout_minutes(game: object, scheduler_config: dict | None = None
     return game_timeout if game_timeout > 0 else max(1, global_timeout)
 
 
+def effective_stall_minutes(scheduler_config: dict | None = None) -> int:
+    """返回「脚本无响应」判定阈值（分钟，日志多久没有新增就判定卡住）。
+
+    0 表示关闭该检测（只依赖整体超时）。默认 log_scanner.DEFAULT_STALL_MINUTES。
+    """
+    config = scheduler_config or load_monitor.get_scheduler_config()
+    try:
+        value = int(config.get("stall_timeout_minutes", log_scanner.DEFAULT_STALL_MINUTES))
+    except (TypeError, ValueError):
+        value = log_scanner.DEFAULT_STALL_MINUTES
+    return max(0, value)
+
+
 def classify_task_result(returncode: int | None, startup_error: str | None,
                          summary: dict | None) -> str:
     """Classify a finished task without treating process exit as business success.
@@ -104,6 +117,8 @@ class RunningTask:
     kind: str = "script"
     request_key: str = ""
     start_time: float = field(default_factory=time.monotonic)
+    # epoch 秒：用于和日志文件的 mtime 比较，判定脚本是否还在产出日志
+    started_epoch: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -382,6 +397,8 @@ class Scheduler:
             "diagnostics": list((summary or {}).get("diagnostics", []))
             + list(error_lines or []),
             "debug_screenshot": debug_screenshot,
+            # 脚本自己在游戏窗口内保存的错误截图（比全屏桌面截图更贴近现场）
+            "extra_screenshots": [],
         }
 
     @staticmethod
@@ -431,6 +448,81 @@ class Scheduler:
         else:
             _dbg("debug screenshot failed: %s" % getattr(game, "id", "game"))
         return path
+
+    def _handle_stuck_task(self, rt, status: str, message: str, *,
+                           reason_detail: str = "", now: float | None = None) -> None:
+        """处理卡住的任务（整体超时或日志长时间无新增）。
+
+        顺序很重要：先抓截图（此时画面还是卡住那一刻），再收集日志上下文并让 AI
+        结合截图诊断，最后才终结进程。终结只杀脚本进程，不动游戏窗口，方便用户
+        接管排查。
+        """
+        game = rt.game
+        now = time.monotonic() if now is None else now
+        # 1. 先截图：owner 冻结的画面就是用户要看的现场
+        debug_screenshot = self._capture_debug_screenshot(rt, status)
+        # 2. 收集日志：错误行 + 错误前后的原始上下文（后者才是 AI 能读懂的部分）
+        error_lines: list[str] = []
+        log_context: list[str] = []
+        if getattr(rt, "kind", "script") != "macro":
+            error_lines = log_scanner.scan_increment(game, self._log_baselines)
+            try:
+                raw_context = log_scanner.scan_ai_context(
+                    game, self._log_baselines.get(game.id, {}))
+                log_context = log_scanner.trim_noise(raw_context)
+            except Exception:
+                log_context = []
+        # 3. 让 AI 看截图 + 日志，给出卡在哪、为什么、怎么办。
+        # 总控台的全屏截图可能只拍到桌面，脚本自己保存的窗口内截图更可靠，一起给。
+        ai_diagnosis = ""
+        screenshots = [debug_screenshot] if debug_screenshot else []
+        try:
+            for path in log_scanner.find_error_screenshots(
+                    game, since=getattr(rt, "started_epoch", None)):
+                if path not in screenshots:
+                    screenshots.append(path)
+        except Exception:
+            pass
+        try:
+            ai_diagnosis = ai_analyzer.analyze_timeout(
+                game.name, error_lines, rt.task_name,
+                context_lines=log_context,
+                screenshot_paths=screenshots or None,
+            )
+        except Exception:
+            ai_diagnosis = ""
+        outcome = self._make_outcome(
+            rt, status, error_lines=error_lines,
+            debug_screenshot=debug_screenshot,
+        )
+        outcome["ai_diagnosis"] = ai_diagnosis
+        outcome["log_context"] = log_context
+        outcome["extra_screenshots"] = [path for path in screenshots[1:]]
+        self._record_outcome(rt.request_key, outcome)
+        self._emit_event("task_timeout",
+            game_id=game.id, game_name=game.name,
+            message="[%s] %s" % (game.name, message),
+            completed_games=list(self._completed_game_names),
+            total=self._total_tasks,
+            timeout_game=game.name,
+            error_lines=error_lines,
+            ai_diagnosis=ai_diagnosis,
+            timeout_tasks=[outcome],
+            diagnostic_messages=error_lines,
+            debug_screenshot=debug_screenshot)
+        # 4. 最后才终结脚本进程，避免把它卡在错误界面白等整体超时
+        try:
+            if rt.handle and rt.handle.poll() is None:
+                rt.handle.terminate()
+                _dbg("timeout: terminated %s%s" % (
+                    game.name, f" ({reason_detail})" if reason_detail else ""))
+        except Exception:
+            pass
+        # 5. 按 close_game_after 清理游戏与启动器进程，避免超时后残留占着下一个任务
+        try:
+            self._run_post_task_lifecycle(game)
+        except Exception:
+            pass
 
     def _run_post_task_lifecycle(self, game) -> None:
         """Run configured end-process startup and end macro for any terminal task."""
@@ -622,6 +714,14 @@ class Scheduler:
                     summary = {} if rt.kind == "macro" else log_scanner.scan_task_summary(
                         g, baseline_sizes=self._log_baselines.get(g.id, {})
                     )
+                    # 在清理基线之前抓日志上下文：失败/未完成时让 AI 结合截图诊断原因
+                    log_context: list[str] = []
+                    if rt.kind != "macro" and classify_task_result(returncode, startup_error, summary) in ("failed", "unfinished"):
+                        try:
+                            log_context = log_scanner.trim_noise(
+                                log_scanner.scan_ai_context(g, self._log_baselines.get(g.id, {})))
+                        except Exception:
+                            log_context = []
                     if rt.kind != "macro":
                         log_scanner.cleanup_baseline(g, self._log_baselines)
                     status = classify_task_result(returncode, startup_error, summary)
@@ -638,6 +738,13 @@ class Scheduler:
                             summary=summary,
                             debug_screenshot=debug_screenshot,
                         )
+                        outcome["log_context"] = log_context
+                        if task_failed or task_unfinished:
+                            try:
+                                outcome["extra_screenshots"] = log_scanner.find_error_screenshots(
+                                    g, since=getattr(rt, "started_epoch", None))
+                            except Exception:
+                                outcome["extra_screenshots"] = []
                         self._record_outcome(rt.request_key, outcome)
                         self._emit_event(
                             "task_failed" if (task_failed or task_unfinished) else "task_done",
@@ -671,15 +778,19 @@ class Scheduler:
                             error_lines=summary["diagnostics"],
                             diagnostic_messages=summary["diagnostics"],
                         )
-                    self._run_post_task_lifecycle(g)
+                    # 超时/无响应的任务已在 _handle_stuck_task 里清理过进程，避免重复清理
+                    if not already_timed_out:
+                        self._run_post_task_lifecycle(g)
                     # 1c. 只有该实例关联的所有 pending/running 任务都结束后
                     # 才释放实例；不能按单个已完成游戏直接关闭共享实例。
                     self._release_mumu_task(g)
 
-                # 1b. Check for timeouts
+                # 1b. Check for timeouts and stalled (no log output) scripts
                 timeout_config = load_monitor.get_scheduler_config()
                 timed_out = []
+                stalled = []
                 now = time.monotonic()
+                stall_minutes = effective_stall_minutes(timeout_config)
                 with self._lock:
                     for rt in self._running:
                         elapsed = now - rt.start_time
@@ -688,37 +799,26 @@ class Scheduler:
                                 and rt.request_key not in self._timeout_reported):
                             timed_out.append((rt, timeout_minutes))
                             self._timeout_reported.add(rt.request_key)
+                            continue
+                        # 脚本持续无响应：日志文件长时间没有新增，判定卡死在错误界面
+                        # （例如抛异常后 GUI 停在错误框，不会自行退出）。
+                        if stall_minutes and rt.kind == "script" and rt.request_key not in self._timeout_reported:
+                            stall_seconds = log_scanner.log_stalled_seconds(
+                                rt.game, since=getattr(rt, "started_epoch", None))
+                            if stall_seconds > stall_minutes * 60:
+                                stalled.append((rt, stall_minutes, stall_seconds))
+                                self._timeout_reported.add(rt.request_key)
                 for rt, timeout_minutes in timed_out:
                     _dbg("timeout: %s elapsed=%.0fs" % (rt.game.name, now - rt.start_time))
-                    # Capture before terminating the script/game tree so the
-                    # screenshot shows the exact stuck screen the user will
-                    # need to inspect after taking over the machine.
-                    debug_screenshot = self._capture_debug_screenshot(rt, "timeout")
-                    # Scan log for errors to include in timeout notification
-                    error_lines = [] if rt.kind == "macro" else log_scanner.scan_increment(rt.game, self._log_baselines)
-                    outcome = self._make_outcome(
-                        rt, "timeout", error_lines=error_lines,
-                        debug_screenshot=debug_screenshot,
-                    )
-                    self._record_outcome(rt.request_key, outcome)
-                    self._emit_event("task_timeout",
-                        game_id=rt.game.id, game_name=rt.game.name,
-                        message="[%s] 运行超过 %d 分钟" % (rt.game.name, timeout_minutes),
-                        completed_games=list(self._completed_game_names),
-                        total=self._total_tasks,
-                        timeout_game=rt.game.name,
-                        error_lines=error_lines,
-                        ai_diagnosis="",
-                        timeout_tasks=[outcome],
-                        diagnostic_messages=error_lines,
-                        debug_screenshot=debug_screenshot)
-                    # Terminate the timed-out process to avoid hanging forever
-                    try:
-                        if rt.handle and rt.handle.poll() is None:
-                            rt.handle.terminate()
-                            _dbg("timeout: terminated %s" % rt.game.name)
-                    except Exception:
-                        pass
+                    self._handle_stuck_task(rt, "timeout", "运行超过 %d 分钟" % timeout_minutes,
+                                            reason_detail="", now=now)
+                for rt, stall_minutes_used, stall_seconds in stalled:
+                    _dbg("stalled: %s no log output for %.0fs (limit %d min)"
+                         % (rt.game.name, stall_seconds, stall_minutes_used))
+                    self._handle_stuck_task(
+                        rt, "timeout",
+                        "日志 %d 分钟没有新增，判定无响应" % stall_minutes_used,
+                        reason_detail="stalled %.0fs" % stall_seconds, now=now)
 
                 # 2. Pick candidate
                 candidate = None

@@ -12,11 +12,14 @@ DeepSeek remains the default.  Other providers can be selected by changing
 the provider/base URL/model in scheduler settings; business-level analysis
 functions below intentionally keep their existing signatures.
 """
+import base64
 import json
+import os
 import re
 import sys as _sys
 import urllib.request
 import urllib.error
+import uuid
 from pathlib import Path
 from credential_store import CredentialStore
 
@@ -68,6 +71,15 @@ AI_PROVIDER_PRESETS = {
         "model": "llama3.2",
         "models": ["llama3.2", "qwen2.5"],
     },
+    # opencode-go 网关：与 reasonix 桌面端同一账号/端点。deepseek-v4.1-flash 支持图片输入，
+    # 用于把失败截图一起交给 AI 分析（llama3.2 等本地模型不支持图片）。
+    "opencode-go": {
+        "base_url": "https://opencode.ai/zen/go/v1",
+        "model": "deepseek-v4.1-flash",
+        "models": ["deepseek-v4.1-flash", "deepseek-v4-pro", "glm-5.3-flash", "qwen3.8-flash"],
+        "vision": True,
+        "requires_session_header": True,
+    },
 }
 
 GUIDE_ANALYSIS_PROMPT_VERSION = "generic-guide-v1"
@@ -106,6 +118,44 @@ def _get_api_key(provider: str | None = None) -> str:
         value = (store.get_secret(name) or "").strip()
         if value:
             return value
+    return _read_reasonix_env_key(provider)
+
+
+def _read_reasonix_env_key(provider: str) -> str:
+    """回退：从 reasonix 桌面端的全局 .env 读取该网关的 API key。
+
+    opencode-go 的额度属于 reasonix 账号（key 存在 %APPDATA%\\reasonix\\.env），
+    这里只做读取、不复制到别处；找不到就返回空串，由调用方静默跳过。
+    """
+    env_names = {
+        "opencode-go": (
+            "OPENCODE_GO_API_KEY",
+            "OPEN_CODE_GO_API_KEY",
+            "REASONIX_CONNECTION_E84F68C0796E302C65CB01CB46F97764_KEY",
+        ),
+    }.get(provider, ())
+    if not env_names:
+        return ""
+    candidates = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "reasonix" / ".env")
+    candidates.append(Path.home() / ".reasonix" / ".env")
+    for env_path in candidates:
+        try:
+            text = env_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        values: dict[str, str] = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            values[key.strip()] = value.strip().strip('"').strip("'")
+        for name in env_names:
+            if values.get(name):
+                return values[name]
     return ""
 
 
@@ -141,13 +191,23 @@ def _call_llm(messages: list[dict], max_tokens: int = 800) -> str:
         "temperature": 0.3,
         "max_tokens": max_tokens,
     }, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+    preset = AI_PROVIDER_PRESETS.get(_get_provider(), {})
+    if preset.get("requires_session_header"):
+        # opencode-go 的 Cloudflare 前置会拒绝默认 urllib UA，且要求会话头。
+        headers["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        headers["Accept"] = "application/json"
+        headers["x-opencode-session"] = uuid.uuid4().hex
     req = urllib.request.Request(
         _get_base_url(),
         data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
+        headers=headers,
         method="POST",
     )
     try:
@@ -164,6 +224,25 @@ def _call_llm(messages: list[dict], max_tokens: int = 800) -> str:
             except Exception:
                 pass
         return ""
+
+
+def _encode_image(image_path: str) -> dict | None:
+    """把截图编码成 OpenAI 兼容的 image_url content 片段；失败返回 None。"""
+    if not image_path:
+        return None
+    try:
+        raw = Path(image_path).read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    suffix = Path(image_path).suffix.lower().lstrip(".") or "png"
+    if suffix == "jpg":
+        suffix = "jpeg"
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/{suffix};base64,{base64.b64encode(raw).decode()}"},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -248,13 +327,17 @@ def analyze_video_content(
 # Public API
 # ---------------------------------------------------------------------------
 
-def analyze_timeout(game_name: str, error_lines: list[str], task_name: str) -> str:
-    """Analyze a timeout event with error context.
+def analyze_timeout(game_name: str, error_lines: list[str], task_name: str,
+                    *, context_lines: list[str] | None = None,
+                    screenshot_paths: list[str] | None = None) -> str:
+    """Analyze a timeout event with error context, log context and screenshots.
 
     Args:
         game_name: Display name of the game (e.g. "鸣潮").
         error_lines: Error log lines collected by log_scanner.
         task_name: Name of the task that timed out.
+        context_lines: 错误行前后的原始日志（比只给 ERROR 行更能说明卡在哪）。
+        screenshot_paths: 卡住时抓的截图路径；视觉模型会一起看。
 
     Returns:
         AI diagnosis string, or empty string if no API key / call fails.
@@ -263,30 +346,40 @@ def analyze_timeout(game_name: str, error_lines: list[str], task_name: str) -> s
     if not api_key:
         return ""
     error_text = "\n".join(error_lines[:10]) if error_lines else "(无异常日志行)"
+    context_text = "\n".join(context_lines or []) or error_text
     system_prompt = (
         "你是手游自动化脚本运维专家。"
-        "根据用户提供的异常日志，简要分析可能的原因并给出建议。"
-        "回复风格：简洁、结构化，不超过 200 字。"
-        "如果日志不足以判断，请如实说明。"
+        "根据用户提供的游戏内截图和脚本日志，判断脚本卡在什么界面、为什么停下，"
+        "并给出用户可执行的下一步（例如“手动进游戏补做 X”“重新运行即可”）。"
+        "回复风格：简洁、结构化，不超过 250 字。"
+        "只根据证据判断；证据不足时明确说还需要看什么。"
     )
     user_prompt = (
-        f"游戏「{game_name}」在执行任务「{task_name}」时超时。\n\n"
-        f"异常日志行：\n{error_text}\n\n"
-        f"请分析原因并给出建议。"
+        f"游戏「{game_name}」在执行任务「{task_name}」时超时/无响应。\n\n"
+        f"日志上下文（含错误行前后的原始日志）：\n{context_text}\n\n"
+        f"请结合截图说明：当前画面停在哪、最可能的原因、建议怎么做。"
     )
+    content: list[dict] = [{"type": "text", "text": user_prompt}]
+    for path in (screenshot_paths or [])[:2]:
+        image = _encode_image(path)
+        if image is not None:
+            content.append(image)
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
+        {"role": "user", "content": content if len(content) > 1 else user_prompt},
     ]
     return _call_llm(messages)
 
 
-def analyze_completion(games_summary: list[dict]) -> str:
+def analyze_completion(games_summary: list[dict], *,
+                       screenshot_paths: list[str] | None = None) -> str:
     """Summarize failed/skipped tasks across all completed games.
 
     Args:
         games_summary: List of dicts with keys:
-            game_name, completed (list), failed (list), skipped (list)
+            game_name, completed (list), failed (list), skipped (list),
+            可选 log_context (list[str]) —— 该游戏失败前后的原始日志。
+        screenshot_paths: 失败时的截图；有视觉模型时会一起看。
 
     Returns:
         AI summary string highlighting tasks that need manual follow-up.
@@ -308,22 +401,32 @@ def analyze_completion(games_summary: list[dict]) -> str:
         report_lines.append(f"  已完成: {', '.join(completed) if completed else '(无)'}")
         if failed:
             report_lines.append(f"  ❌ 失败: {', '.join(failed)}")
+        log_context = gs.get("log_context") or []
+        if log_context:
+            report_lines.append("  相关日志（最后若干行原始日志）:")
+            report_lines.extend(f"    {line}" for line in log_context)
     if not has_issues:
         return ""  # No failures, no need for AI analysis
     report_text = "\n".join(report_lines)
     system_prompt = (
         "你是手游自动化脚本运维专家。"
-        "根据各游戏自动化脚本的运行结果，列出需要用户手动进入游戏补做的操作。"
+        "根据各游戏自动化脚本的运行结果、相关日志和截图，判断失败原因，"
+        "并列出需要用户手动进入游戏补做的操作。"
         "回复风格：简洁清单式，每行一条，不超过 300 字。"
-        "只关注失败(❌)的任务，已完成的无须提及。"
+        "只关注失败(❌)的任务，已完成的无须提及；不确定的写明不确定。"
     )
     user_prompt = (
         f"以下是自动化脚本的运行结果：\n\n{report_text}\n\n"
-        f"请总结需要手动补做的操作。"
+        f"请结合截图说明失败原因，并总结需要手动补做的操作。"
     )
+    content: list[dict] = [{"type": "text", "text": user_prompt}]
+    for path in (screenshot_paths or [])[:3]:
+        image = _encode_image(path)
+        if image is not None:
+            content.append(image)
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
+        {"role": "user", "content": content if len(content) > 1 else user_prompt},
     ]
     return _call_llm(messages)
 
@@ -335,20 +438,31 @@ def analyze_failure_report(outcomes: list[dict]) -> str:
     belong to a task that already has an explicit failed/timeout result.
     """
     summaries = []
+    screenshots: list[str] = []
     for item in outcomes:
         status = item.get("status", "failed")
         failed = list(item.get("failed", []))
         if status == "timeout":
             failed.append("timeout: " + (item.get("task_name") or "task"))
+        if status == "stalled":
+            failed.append("无响应: " + (item.get("task_name") or "task"))
         if not failed:
             failed = list(item.get("error_lines", []))[:10]
+        screenshot = str(item.get("debug_screenshot", "") or "").strip()
+        if screenshot and screenshot not in screenshots:
+            screenshots.append(screenshot)
+        for extra in item.get("extra_screenshots", []) or []:
+            extra = str(extra or "").strip()
+            if extra and extra not in screenshots:
+                screenshots.append(extra)
         summaries.append({
             "game_name": item.get("game_name", ""),
             "completed": item.get("completed", []),
             "failed": failed,
             "skipped": [],
+            "log_context": list(item.get("log_context", []) or []),
         })
-    return analyze_completion(summaries) if summaries else ""
+    return analyze_completion(summaries, screenshot_paths=screenshots) if summaries else ""
 
 
 def summarize_updates(events_data: list[dict]) -> str:
@@ -428,6 +542,50 @@ def summarize_updates(events_data: list[dict]) -> str:
         {"role": "user", "content": user_prompt},
     ]
     return _call_llm(messages)
+
+
+def review_redemption_codes(text: str, candidates: list[str], *, max_tokens: int = 400) -> str:
+    """让 AI 判定一批候选 token 里哪些是真正的兑换码。
+
+    正则只能看「长得像不像」，无法区分纯字母英文单词（``GTA6``、``AK12``、
+    ``DOGE``）和真正的兑换码。这里把原文（含上下文）和候选列表交给 AI 复核，
+    由它剔除单词、版本号、URL 片段等误报。
+
+    Args:
+        text: 候选码的来源原文（帖子/评论），用于给出上下文。
+        candidates: 正则提取出的候选 token 列表。
+        max_tokens: 允许的最大回复长度。
+
+    Returns:
+        AI 的原始回复文本；AI 未启用或调用失败时返回空串（调用方据此降级）。
+    """
+    if not text or not candidates:
+        return ""
+    if not _get_api_key():
+        return ""
+    system_prompt = (
+        "你是游戏兑换码审核员。给定一段 B 站动态/评论原文和一组候选字符串，"
+        "判断哪些候选是真正的游戏兑换码（可在游戏内兑换礼包）。\n"
+        "判定规则：\n"
+        "- 真正的兑换码：通常由作者明确称为「兑换码/礼包码/CDK/前瞻兑换」，"
+        "或出现在兑换码列表中，形如 6-20 位字母数字混合串或专用英文代号。\n"
+        "- 不是兑换码：URL 片段、网盘提取码、英文单词、游戏名/角色名、版本号、"
+        "日期、UID、BV 号、表情包代码（如 [doge]）、标题里的普通英文。\n"
+        "只输出 JSON 数组，不要解释、不要 Markdown 代码块，例如：\n"
+        '["ABCD1234","WAKINGMOON"]\n'
+        "如果没有真正的兑换码，输出 []。"
+    )
+    user_prompt = (
+        f"原文：\n{str(text)[:2000]}\n\n"
+        f"候选：\n{json.dumps(list(candidates), ensure_ascii=False)}"
+    )
+    return str(_call_llm(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        max_tokens=max(120, int(max_tokens)),
+    ) or "").strip()
 
 
 def _normalize_subjects(value: object) -> list[dict[str, str]]:

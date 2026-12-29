@@ -5,10 +5,19 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+
+# 配置读写串行化锁。
+# Windows 上 ``os.replace`` 与另一线程正在读取同一文件会抛
+# ``PermissionError``（文件被占用），并发保存不同分区时互相撕裂。
+# 配置写入本身是毫秒级操作，用一把模块级可重入锁串行化读写代价可忽略，
+# 却能保证「并发写串行化」这一契约。
+_CONFIG_IO_LOCK = threading.RLock()
 
 
 DEFAULT_SCHEDULER = {
@@ -18,6 +27,8 @@ DEFAULT_SCHEDULER = {
     "gpu_threshold": 90,
     "load_check_interval_sec": 3,
     "timeout_minutes": 10,
+    # 日志多久（分钟）没有新增就判定「脚本无响应」，先截图再终结；0 = 关闭该检测
+    "stall_timeout_minutes": 5,
     "proxy_start_command": "",
     "proxy_stop_command": "",
     "schedule_time": "",
@@ -144,17 +155,18 @@ class ConfigService:
     def load_all(self) -> dict[str, Any]:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         result = self.defaults()
-        for name, path in self.paths.items():
-            if not path.exists():
-                continue
-            try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(value, dict) and isinstance(result[name], dict):
-                    result[name].update(value)
-                elif name == "games" and isinstance(value, list):
-                    result[name] = value
-            except (OSError, json.JSONDecodeError):
-                self._quarantine_invalid(path)
+        with _CONFIG_IO_LOCK:
+            for name, path in self.paths.items():
+                if not path.exists():
+                    continue
+                try:
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(value, dict) and isinstance(result[name], dict):
+                        result[name].update(value)
+                    elif name == "games" and isinstance(value, list):
+                        result[name] = value
+                except (OSError, json.JSONDecodeError):
+                    self._quarantine_invalid(path)
         self._migrate_legacy_secrets(result)
         self._migrate_macro_sequences(result)
         # Proxy GUI macros were an experimental, non-generic path. Keep old
@@ -172,22 +184,26 @@ class ConfigService:
         report = self.validate(config)
         if not report.is_healthy:
             return report
-        for name, path in self.paths.items():
-            self._atomic_json_write(path, config.get(name, self.defaults()[name]))
+        with _CONFIG_IO_LOCK:
+            for name, path in self.paths.items():
+                self._atomic_json_write(path, config.get(name, self.defaults()[name]))
         return report
 
     def save_section(self, name: str, value: Any) -> HealthReport:
-        config = self.load_all()
-        if name not in config:
-            return HealthReport([ValidationIssue("error", "未知配置分区", name)])
-        config[name] = value
-        report = self.validate(config)
-        if not report.is_healthy:
-            return report
-        # Section saves are intentionally isolated.  The discovery modules
-        # have independent enable/disable and migration lifecycles; saving a
-        # code setting must not rewrite guide settings (or vice versa).
-        self._atomic_json_write(self.paths[name], value)
+        # 读-改-写必须整体持有串行化锁，否则两个并发 save_section 会基于
+        # 同一份旧快照互相覆盖（丢失更新）。
+        with _CONFIG_IO_LOCK:
+            config = self.load_all()
+            if name not in config:
+                return HealthReport([ValidationIssue("error", "未知配置分区", name)])
+            config[name] = value
+            report = self.validate(config)
+            if not report.is_healthy:
+                return report
+            # Section saves are intentionally isolated.  The discovery modules
+            # have independent enable/disable and migration lifecycles; saving a
+            # code setting must not rewrite guide settings (or vice versa).
+            self._atomic_json_write(self.paths[name], value)
         return report
 
     def validate(self, config: dict[str, Any]) -> HealthReport:
@@ -373,23 +389,25 @@ class ConfigService:
     def create_backup(self, reason: str = "manual") -> Path:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         target = self.backup_dir / f"{timestamp}-{reason}"
-        target.mkdir(parents=True, exist_ok=True)
-        for path in self.paths.values():
-            if path.exists():
-                shutil.copy2(path, target / path.name)
-        backups = sorted(self.backup_dir.glob("*"), key=lambda item: item.stat().st_mtime, reverse=True)
-        for stale in backups[5:]:
-            shutil.rmtree(stale, ignore_errors=True)
+        with _CONFIG_IO_LOCK:
+            target.mkdir(parents=True, exist_ok=True)
+            for path in self.paths.values():
+                if path.exists():
+                    shutil.copy2(path, target / path.name)
+            backups = sorted(self.backup_dir.glob("*"), key=lambda item: item.stat().st_mtime, reverse=True)
+            for stale in backups[5:]:
+                shutil.rmtree(stale, ignore_errors=True)
         return target
 
     def _quarantine_invalid(self, path: Path) -> None:
         invalid_dir = self.backup_dir / "invalid"
-        invalid_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        try:
-            shutil.move(str(path), str(invalid_dir / f"{path.stem}-{stamp}{path.suffix}"))
-        except OSError:
-            pass
+        with _CONFIG_IO_LOCK:
+            invalid_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            try:
+                shutil.move(str(path), str(invalid_dir / f"{path.stem}-{stamp}{path.suffix}"))
+            except OSError:
+                pass
 
     def _migrate_legacy_secrets(self, config: dict[str, Any]) -> None:
         """Move old plaintext AI credentials out of scheduler.json once."""

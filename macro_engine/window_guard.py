@@ -7,7 +7,7 @@ import time
 from ctypes import wintypes
 from dataclasses import dataclass
 
-from .models import WindowSignature
+from .models import WindowSignature, normalize_class_name
 
 
 @dataclass
@@ -67,7 +67,9 @@ class WindowGuard:
             return False, "未找到前台窗口"
         if signature.process_name and info.process_name.lower() != signature.process_name.lower():
             return False, "前台进程不匹配"
-        if signature.class_name and info.class_name != signature.class_name:
+        # 类名比较前先归一化：WPF 窗口类名带随实例变化的 GUID（HwndWrapper[name;;GUID]），
+        # 直接严格相等会让宏永远失配（鸣潮启动宏“等待平台窗口超时”的根因）。
+        if signature.class_name and normalize_class_name(info.class_name) != normalize_class_name(signature.class_name):
             return False, "前台窗口类不匹配"
         if signature.title_pattern and not re.search(signature.title_pattern, info.title, re.IGNORECASE):
             return False, "前台窗口标题不匹配"

@@ -46,6 +46,100 @@ class DiscoveryModuleTests(unittest.TestCase):
         text = "兑换码：F5F4D3B2A2；链接 https://www.bilibili.com/video/BV1abc123456；UID 1955897084；版本 3.5"
         self.assertEqual(extract_codes(text), ["F5F4D3B2A2"])
 
+    # ------------------------------------------------------------------
+    # 兑换码误报：URL 片段 / 提取码 / 纯字母单词
+    # ------------------------------------------------------------------
+    def test_code_extraction_ignores_fragments_inside_obfuscated_share_url(self):
+        """回归：分享文案用「删汉字」混淆 URL 时，URL 内片段不得当成兑换码。
+
+        旧实现只看命中点前 24 个字符里有没有 http，混淆后协议头距 token 过远
+        就漏判，导致 pan.baidu.com/s/xxx、?pwd=xxx、quark.cn/s/xxx 全部进库。
+        """
+        text = (
+            "【交错最新兑换码】世界杯决赛补给 免费5抽速来领取 SpainArgentina"
+            " / 交错小开关&订单群 / 【度娘】"
+            " / https://pan.删汉字baidu.com/s/删汉字1f91hPL1q2Fnr删汉字U3m7LnUAdw?pwd=zmxl"
+            " 提取码: zmxl / 【夸某】"
+            " / https://pan删汉字.quark删汉字.cn/s/988d829删汉字ab442"
+        )
+        self.assertEqual(extract_codes(text), ["SPAINARGENTINA"])
+
+    def test_code_extraction_keeps_real_codes_next_to_urls(self):
+        """URL 过滤不能误杀同一段文本里的真码（含纯字母前瞻码）。"""
+        mixed = "白银之城官服下载\nhttps://silverpalace.leyuansu.com/zh-cn/home\n兑换码silverpalace1214"
+        self.assertEqual(extract_codes(mixed), ["SILVERPALACE1214"])
+        # 码在 URL 之前，URL 不得吞掉它。
+        before = "LSXY520 https://example.com/path/abcdef123"
+        self.assertEqual(extract_codes(before), ["LSXY520"])
+        # 纯字母前瞻码（官方明说"都是字母没有数字"）必须保留。
+        pure = "本次兑换码中都是字母，没有数字。\nFOGDENGAME\nEYEOFDELUSION\nSUMMERTIME"
+        self.assertEqual(extract_codes(pure), ["FOGDENGAME", "EYEOFDELUSION", "SUMMERTIME"])
+
+    def test_code_extraction_ignores_netdisk_extraction_password(self):
+        """网盘「提取码: ab12」是分享口令，不是兑换码。"""
+        self.assertEqual(extract_codes("链接：https://pan.baidu.com/s/xyz123 提取码: ab12"), [])
+
+    def test_ai_reviewer_drops_words_and_guard_against_hallucination(self):
+        """AI 复核只做删减：剔除英文单词，且不能凭空新增兑换码。"""
+        from bili_code_service import CodeAiReviewer
+
+        text = "记得上线检查下，别漏了星声 [doge] 下周六前瞻兑换码"
+        codes = ["DOGE", "GTA6", "WAKINGMOON"]
+        with tempfile.TemporaryDirectory() as temp:
+            calls: list[list[str]] = []
+
+            def review_fn(_text, candidates):
+                calls.append(list(candidates))
+                return '["WAKINGMOON", "FAKECODE999"]'
+
+            reviewer = CodeAiReviewer(Path(temp), review_fn=review_fn)
+            self.assertEqual(reviewer.review(text, codes), ["WAKINGMOON"])
+            self.assertEqual(len(calls), 1)
+            # 同一段文字 + 同一批候选命中缓存，不重复计费。
+            self.assertEqual(reviewer.review(text, codes), ["WAKINGMOON"])
+            self.assertEqual(len(calls), 1)
+            # 候选集合变化（正则规则调整）时必须重新复核。
+            reviewer.review(text, codes + ["NEWCODE1"])
+            self.assertEqual(len(calls), 2)
+
+    def test_ai_reviewer_falls_back_to_regex_when_ai_unavailable(self):
+        """AI 未启用/回复无效时降级为纯正则结果，绝不把真码整批丢掉。"""
+        from bili_code_service import CodeAiReviewer
+
+        text = "本次兑换码：FOGDENGAME"
+        codes = ["FOGDENGAME"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # AI 未启用（返回空）
+            silent = CodeAiReviewer(root / "silent", review_fn=lambda _t, _c: "")
+            self.assertEqual(silent.review(text, codes), codes)
+            # AI 回复无法解读（既不是 JSON 数组也没提到候选）→ 同样降级
+            noisy = CodeAiReviewer(root / "noisy", review_fn=lambda _t, _c: "这些看起来都不像兑换码")
+            self.assertEqual(noisy.review(text, codes), codes)
+            # 明确的空数组是有效判定：确实没有兑换码
+            empty = CodeAiReviewer(root / "empty", review_fn=lambda _t, _c: "[]")
+            self.assertEqual(empty.review(text, codes), [])
+
+    def test_ai_reviewer_respects_per_run_budget(self):
+        """单次扫描的 AI 调用有上限，预算用尽后沿用正则结果。"""
+        from bili_code_service import CodeAiReviewer
+
+        codes = ["FOGDENGAME"]
+        calls: list[int] = []
+        with tempfile.TemporaryDirectory() as temp:
+            reviewer = CodeAiReviewer(
+                Path(temp),
+                review_fn=lambda _t, _c: (calls.append(1), '["FOGDENGAME"]')[1],
+                max_calls_per_run=2,
+            )
+            for index in range(5):
+                reviewer.review(f"文本{index}", codes)
+            self.assertEqual(len(calls), 2)
+            # 新一次扫描重置预算
+            reviewer.reset_budget()
+            reviewer.review("新文本", codes)
+            self.assertEqual(len(calls), 3)
+
     def test_code_scan_merges_evidence_and_preserves_manual_invalid(self):
         adapter = FakeBiliAdapter()
         with tempfile.TemporaryDirectory() as temp:
@@ -866,6 +960,109 @@ class DiscoveryModuleTests(unittest.TestCase):
             self.assertTrue(service.restore_candidate(candidate.candidate_id))
             self.assertFalse(service.is_excluded(game_id="game", asset_sha256="a" * 64))
             self.assertEqual(service.get_candidate(candidate.candidate_id).status, "candidate")
+
+    # ------------------------------------------------------------------
+    # 攻略图重复抓取（跨 trigger 去重）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _make_candidate(candidate_id, trigger_type, trigger_id, asset_sha, subject="角色", **overrides):
+        """构造一条攻略候选替身，字段与 GuideCandidate 对齐。"""
+        value = dict(
+            candidate_id=candidate_id,
+            trigger_type=trigger_type,
+            trigger_id=trigger_id,
+            event_id=None,
+            game_id="game",
+            subject_names=[subject],
+            query_text=f"测试游戏 {subject} 综合攻略",
+            source_type="comment_image",
+            source_id="BV1test",
+            source_url="https://www.bilibili.com/video/BV1test",
+            author_uid=123,
+            author_name="攻略作者",
+            published_at=datetime.now().replace(microsecond=0),
+            asset_sha256=asset_sha,
+            primary_subject=subject,
+        )
+        value.update(overrides)
+        return GuideCandidate(**value)
+
+    def test_same_image_from_two_triggers_is_merged_into_one_candidate(self):
+        """同一张图被手动搜索和日历触发分别抓到时，只保留一条候选。"""
+        with tempfile.TemporaryDirectory() as temp:
+            service = GuideDiscoveryService(Path(temp))
+            shared_sha = "b" * 64
+            manual = self._make_candidate("manual-1", "manual_query", "query-1", shared_sha)
+            calendar = self._make_candidate("calendar-1", "calendar_event", "event-1", shared_sha)
+
+            index = service._empty_index()
+            index["candidates"][manual.candidate_id] = service._candidate_to_dict(manual)
+            service._merge_candidates([calendar], index)
+            service._write_index(index)
+
+            self.assertEqual(len(index["candidates"]), 1)
+            keeper = index["candidates"]["manual-1"]
+            self.assertEqual(sorted(keeper["trigger_ids"]), ["event-1", "query-1"])
+            # 两个入口都应能看到这条候选，否则其中一边会显示"没抓到图"。
+            self.assertEqual(len(service.list_candidates("query-1")), 1)
+            self.assertEqual(len(service.list_candidates("event-1")), 1)
+
+    def test_dedupe_collapses_historical_duplicates_and_keeps_best_status(self):
+        """历史索引里已有的重复候选在读取时收敛，保留最可信的那条。"""
+        with tempfile.TemporaryDirectory() as temp:
+            service = GuideDiscoveryService(Path(temp))
+            shared_sha = "c" * 64
+            low = self._make_candidate("dup-low", "manual_query", "query-1", shared_sha)
+            high = self._make_candidate("dup-high", "calendar_event", "event-1", shared_sha, status="confirmed")
+            index = service._empty_index()
+            index["candidates"][low.candidate_id] = service._candidate_to_dict(low)
+            index["candidates"][high.candidate_id] = service._candidate_to_dict(high)
+            # 排除记录指向将被删除的那条，合并后必须跟着改指向保留条目。
+            index["exclusions"]["ex-1"] = {
+                "exclusion_id": "ex-1", "scope": "game", "game_id": "game",
+                "candidate_id": "dup-low", "asset_sha256": shared_sha, "active": True,
+            }
+            service._write_index(index)
+
+            candidates = service.list_candidates()
+
+            self.assertEqual(len(candidates), 1)
+            # confirmed 比 candidate 更可信，应保留它。
+            self.assertEqual(candidates[0].candidate_id, "dup-high")
+            self.assertEqual(sorted(candidates[0].trigger_ids), ["event-1", "query-1"])
+            self.assertEqual(service._read_index()["exclusions"]["ex-1"]["candidate_id"], "dup-high")
+
+    def test_dedupe_does_not_merge_different_images_or_games(self):
+        """判重必须保守：不同图片、不同游戏都不能被合并。"""
+        with tempfile.TemporaryDirectory() as temp:
+            service = GuideDiscoveryService(Path(temp))
+            first = self._make_candidate("a-1", "manual_query", "query-1", "d" * 64)
+            other_image = self._make_candidate("a-2", "manual_query", "query-1", "e" * 64)
+            other_game = self._make_candidate("a-3", "manual_query", "query-1", "d" * 64, game_id="other-game")
+            index = service._empty_index()
+            for candidate in (first, other_image, other_game):
+                index["candidates"][candidate.candidate_id] = service._candidate_to_dict(candidate)
+
+            service._dedupe_candidates(index)
+
+            self.assertEqual(len(index["candidates"]), 3)
+
+    def test_merged_candidate_recovers_from_failed_when_real_evidence_arrives(self):
+        """先失败后成功：合并时拿到新证据应恢复为 candidate，避免图库显示"需要修复"。"""
+        with tempfile.TemporaryDirectory() as temp:
+            service = GuideDiscoveryService(Path(temp))
+            shared_sha = "f" * 64
+            failed = self._make_candidate("failed-1", "manual_query", "query-1", shared_sha,
+                                          status="failed", failure_reason="图片下载失败")
+            fresh = self._make_candidate("fresh-1", "calendar_event", "event-1", shared_sha)
+            index = service._empty_index()
+            index["candidates"][failed.candidate_id] = service._candidate_to_dict(failed)
+
+            service._merge_candidates([fresh], index)
+
+            keeper = index["candidates"]["failed-1"]
+            self.assertEqual(keeper["status"], "candidate")
+            self.assertIsNone(keeper["failure_reason"])
 
 
 if __name__ == "__main__":

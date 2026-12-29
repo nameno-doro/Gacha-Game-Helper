@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import unittest
+from http.cookiejar import CookieJar
 
 from bilibili_api.login_v2 import QrCodeLoginEvents
 
@@ -9,7 +10,9 @@ from bili_qr_login import (
     BiliQrLoginCancelled,
     BiliQrLoginError,
     BiliQrLoginService,
+    BiliWebQrLogin,
     clear_bili_cookies,
+    extract_login_cookies,
     has_bili_cookies,
 )
 
@@ -73,6 +76,32 @@ class FakeLogin:
 
     def get_credential(self):
         return self.credential
+
+
+class FakeHeaders:
+    def __init__(self, set_cookie_headers):
+        self.set_cookie_headers = set_cookie_headers
+
+    def get_list(self, name):
+        return list(self.set_cookie_headers) if name.lower() == "set-cookie" else []
+
+
+class FakeResponse:
+    def __init__(self, payload, set_cookie_headers=()):
+        self.payload = payload
+        self.headers = FakeHeaders(set_cookie_headers)
+
+    def json(self):
+        return self.payload
+
+
+class FakeHttpSession:
+    def __init__(self, response):
+        self.response = response
+        self.cookies = type("Cookies", (), {"jar": CookieJar()})()
+
+    def get(self, *_args, **_kwargs):
+        return self.response
 
 
 class BiliQrLoginTests(unittest.TestCase):
@@ -170,6 +199,60 @@ class BiliQrLoginTests(unittest.TestCase):
 
         self.assertEqual(store.values, {})
         self.assertFalse(has_bili_cookies(store))
+
+    def test_extract_login_cookies_reads_callback_url_case_insensitively(self):
+        cookies = extract_login_cookies(
+            "https://passport.biligame.com/crossDomain?"
+            "DedeUserID=123&sessdata=token%2Cvalue&BILI_JCT=csrf"
+        )
+
+        self.assertEqual(cookies, {
+            "DedeUserID": "123",
+            "SESSDATA": "token,value",
+            "bili_jct": "csrf",
+        })
+
+    def test_extract_login_cookies_falls_back_to_set_cookie_headers(self):
+        cookies = extract_login_cookies(
+            "https://passport.biligame.com/crossDomain?gourl=https%3A%2F%2Fbilibili.com",
+            [
+                "SESSDATA=session-from-header; Path=/; Domain=bilibili.com; HttpOnly; Secure",
+                "bili_jct=csrf-from-header; Path=/; Domain=bilibili.com",
+                "DedeUserID=456; Path=/; Domain=bilibili.com",
+            ],
+        )
+
+        self.assertEqual(cookies["SESSDATA"], "session-from-header")
+        self.assertEqual(cookies["bili_jct"], "csrf-from-header")
+        self.assertEqual(cookies["DedeUserID"], "456")
+
+    def test_web_qr_poll_builds_credential_from_set_cookie_headers(self):
+        response = FakeResponse(
+            {
+                "code": 0,
+                "data": {
+                    "code": 0,
+                    "url": "https://passport.biligame.com/crossDomain?gourl=x",
+                    "refresh_token": "refresh-value",
+                },
+            },
+            [
+                "SESSDATA=session-from-header; Path=/; Domain=bilibili.com; HttpOnly",
+                "bili_jct=csrf-from-header; Path=/; Domain=bilibili.com",
+                "DedeUserID=789; Path=/; Domain=bilibili.com",
+            ],
+        )
+        login = BiliWebQrLogin(FakeHttpSession(response))
+        login._qr_key = "test-key"
+
+        state = asyncio.run(login.check_state())
+        cookies = login.get_credential().get_cookies()
+
+        self.assertEqual(state, QrCodeLoginEvents.DONE)
+        self.assertEqual(cookies["SESSDATA"], "session-from-header")
+        self.assertEqual(cookies["bili_jct"], "csrf-from-header")
+        self.assertEqual(cookies["DedeUserID"], "789")
+        self.assertEqual(cookies["ac_time_value"], "refresh-value")
 
 
 if __name__ == "__main__":

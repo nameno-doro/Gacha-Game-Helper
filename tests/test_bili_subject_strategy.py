@@ -139,3 +139,16 @@ def test_ai_enrichment_normalizes_generic_subjects():
         "is_up": False,
         "evidence": "结构词",
     }]
+
+
+def test_manual_query_accepts_single_character_subject(tmp_path: Path):
+    """手动查询不设最少字数下限：单字角色名通过校验，空游戏名/空输入仍被拒绝。"""
+    service = GuideDiscoveryService(tmp_path)
+    with patch.object(service.config, "load_all", return_value={"games": [{"id": "game", "name": "测试游戏"}]}):
+        valid, message = service.validate_manual_query("game", "诀")
+        assert valid is True, message
+        assert message == ""
+        # 只有空白或零宽字符（归一化后为空）仍算空输入
+        assert service.validate_manual_query("game", "\ufeff\u200b \r\n")[0] is False
+        # 游戏不在库中依然被拒绝
+        assert service.validate_manual_query("missing-game", "诀")[0] is False

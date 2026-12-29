@@ -9,6 +9,20 @@ from .models import Macro, MacroAction
 from .window_guard import WindowGuard
 
 
+# 窗口尺寸容差：当前窗口客户区与录制尺寸的相对偏差在 ±10% 内即允许回放，
+# 回放时把窗口相对坐标按「当前尺寸 / 录制尺寸」等比映射到新窗口上。
+# 动机：窗口被意外拖动/拉伸后尺寸对不上（如雷神加速器 1533×957 → 1530×957），
+# 旧逻辑要求像素级完全相等，会让宏彻底无法运行。
+WINDOW_SIZE_TOLERANCE = 0.10
+
+
+def _relative_deviation(recorded: int, current: int) -> float:
+    """返回当前尺寸相对录制尺寸的偏差比例（变大为正），录制值缺失时返回 0.0。"""
+    if recorded <= 0:
+        return 0.0
+    return (current - recorded) / recorded
+
+
 class MacroPlayer:
     """Foreground-only player. It verifies focus before every action."""
 
@@ -37,8 +51,18 @@ class MacroPlayer:
             return False, message
         if macro.meta.screen_width and (info.screen_width != macro.meta.screen_width or info.screen_height != macro.meta.screen_height):
             return False, "当前屏幕分辨率与录制环境不一致"
-        if macro.meta.window_width and (info.width != macro.meta.window_width or info.height != macro.meta.window_height):
-            return False, "当前窗口客户区尺寸与录制环境不一致"
+        # 窗口尺寸校验：录入尺寸仅作基准，允许 ±WINDOW_SIZE_TOLERANCE 的相对偏差。
+        # 偏差在容差内时由 _send 把窗口相对坐标等比映射到当前尺寸；
+        # 超出容差说明窗口比例变化过大，等比映射会点错位置，仍拒绝运行并提示重录。
+        if macro.meta.window_width and macro.meta.window_height:
+            dev_w = _relative_deviation(macro.meta.window_width, info.width)
+            dev_h = _relative_deviation(macro.meta.window_height, info.height)
+            if max(abs(dev_w), abs(dev_h)) > WINDOW_SIZE_TOLERANCE:
+                return False, (
+                    "当前窗口尺寸 %dx%d 与录制尺寸 %dx%d 偏差超过 %d%%，请重新录制宏"
+                    % (info.width, info.height, macro.meta.window_width,
+                       macro.meta.window_height, int(WINDOW_SIZE_TOLERANCE * 100))
+                )
         if macro.meta.dpi and info.dpi and info.dpi != macro.meta.dpi:
             return False, "当前窗口 DPI 与录制环境不一致"
         # 绝对模式窗口位置校验：录制用了绝对坐标且记录了窗口位置时，
@@ -106,7 +130,7 @@ class MacroPlayer:
                 if info is None:
                     self.error = "已停止：" + message
                     return True
-                self._send(action, macro.meta, (info.window_left, info.window_top))
+                self._send(action, macro.meta, (info.window_left, info.window_top), (info.width, info.height))
                 self.action_index = index + 1
         except Exception as exc:
             self.error = f"回放异常: {exc}"
@@ -160,10 +184,33 @@ class MacroPlayer:
         user32.mouse_event(0x8001, int(x * 65535 / width), int(y * 65535 / height), 0, 0)
 
     @staticmethod
-    def _send(action: MacroAction, macro_meta: object | None = None, window_origin: tuple[int, int] | None = None) -> None:
+    def _scale_point(action: MacroAction, macro_meta: object | None, window_size: tuple[int, int] | None) -> tuple[int, int]:
+        """把录制的客户区坐标按当前窗口尺寸等比映射，返回新的客户区坐标。
+
+        仅对「窗口相对坐标」生效；录制尺寸缺失或与当前尺寸一致时原样返回。
+        映射公式：new = old × 当前尺寸 / 录制尺寸，用于窗口被拖动/拉伸后
+        点击位置仍落在同一相对位置上（UI 内容随窗口等比重排的场景）。
+        """
+        x, y = action.x or 0, action.y or 0
+        if not window_size or not macro_meta:
+            return x, y
+        if getattr(macro_meta, "coordinate_mode", "absolute") != "window_relative":
+            return x, y
+        rec_w = int(getattr(macro_meta, "window_width", 0) or 0)
+        rec_h = int(getattr(macro_meta, "window_height", 0) or 0)
+        cur_w, cur_h = int(window_size[0] or 0), int(window_size[1] or 0)
+        if rec_w <= 0 or rec_h <= 0 or cur_w <= 0 or cur_h <= 0:
+            return x, y
+        if (cur_w, cur_h) == (rec_w, rec_h):
+            return x, y
+        return round(x * cur_w / rec_w), round(y * cur_h / rec_h)
+
+    @staticmethod
+    def _send(action: MacroAction, macro_meta: object | None = None, window_origin: tuple[int, int] | None = None, window_size: tuple[int, int] | None = None) -> None:
         """发送一个输入事件，按 macro_meta.coordinate_mode 还原窗口相对坐标。
 
         - coordinate_mode == "window_relative" 且 action.relative：客户区偏移 + 当前窗口原点 → 屏幕绝对坐标
+          （窗口尺寸与录制尺寸不一致时先经 _scale_point 等比映射）
         - coordinate_mode == "absolute" 且 action.relative：旧版鼠标相对位移（MOUSEEVENTF_MOVE）
         - action.relative == False：屏幕绝对坐标（MOUSEEVENTF_ABSOLUTE）
         """
@@ -174,10 +221,11 @@ class MacroPlayer:
             user32.keybd_event(action.key or 0, 0, 0x0002, 0)
         elif action.type == "mouse_move":
             if macro_meta and getattr(macro_meta, "coordinate_mode", "absolute") == "window_relative" and action.relative:
-                # 窗口相对坐标 → 还原为屏幕绝对坐标
+                # 窗口相对坐标 → 先等比映射到当前尺寸，再加窗口原点还原为屏幕坐标
                 win_left, win_top = window_origin or (0, 0)
-                abs_x = (action.x or 0) + win_left
-                abs_y = (action.y or 0) + win_top
+                scaled_x, scaled_y = MacroPlayer._scale_point(action, macro_meta, window_size)
+                abs_x = scaled_x + win_left
+                abs_y = scaled_y + win_top
                 width, height = max(user32.GetSystemMetrics(0), 1), max(user32.GetSystemMetrics(1), 1)
                 user32.mouse_event(0x8001, int(abs_x * 65535 / width), int(abs_y * 65535 / height), 0, 0)
             elif action.relative:
@@ -190,7 +238,8 @@ class MacroPlayer:
             # 窗口相对模式下，mouse_down/up 也携带客户区坐标，需先把光标定位到对应屏幕坐标
             if macro_meta and getattr(macro_meta, "coordinate_mode", "absolute") == "window_relative" and action.relative:
                 win_left, win_top = window_origin or (0, 0)
-                MacroPlayer._move_abs((action.x or 0) + win_left, (action.y or 0) + win_top)
+                scaled_x, scaled_y = MacroPlayer._scale_point(action, macro_meta, window_size)
+                MacroPlayer._move_abs(scaled_x + win_left, scaled_y + win_top)
             flags = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
             user32.mouse_event(flags.get(action.button or "left", flags["left"])[0 if action.type == "mouse_down" else 1], 0, 0, 0, 0)
         elif action.type == "mouse_scroll":

@@ -124,6 +124,28 @@ def _share_font_family() -> str:
     return QApplication.font().family()
 
 
+def _markdown_to_styled_html(markdown: str) -> str:
+    """把 Markdown 转成 HTML，让 ``setDefaultStyleSheet()`` 能生效。
+
+    :class:`QTextDocument` 的 ``setDefaultStyleSheet()`` **只对 ``setHtml()`` 生效**，
+    对 ``setMarkdown()`` 无效。分享图是离屏渲染、底图固定白色，一旦样式表失效，
+    文字颜色会退回 QApplication 调色板的文本色——在深色主题下是白色，
+    于是画在白色底图上就是「白底白字」，内容完全看不见。
+
+    这里先用一个临时文档把 Markdown 渲染成 HTML，再由调用方 ``setHtml()``
+    并配好样式表，标题/正文的颜色与字号才能稳定生效，且不受当前主题影响。
+
+    Args:
+        markdown: 待渲染的 Markdown 文本。
+
+    Returns:
+        带完整 HTML 结构的字符串，可直接交给 ``setHtml()``。
+    """
+    renderer = QTextDocument()
+    renderer.setMarkdown(markdown)
+    return renderer.toHtml()
+
+
 def _build_share_image(candidate, game_name: str, analysis: GuideAnalysis | None, output_path: Path) -> QImage:
     source_path = Path(str(getattr(candidate, "local_preview_path", "") or ""))
     source = QImage(str(source_path)) if source_path.is_file() else QImage()
@@ -152,7 +174,9 @@ def _build_share_image(candidate, game_name: str, analysis: GuideAnalysis | None
         "h1{font-size:26px;color:#18202b;margin:0 0 10px 0;}"
         "p{font-size:15px;color:#596273;margin:0;} strong{color:#1677ff;}"
     )
-    header_doc.setMarkdown(header_markdown)
+    # 必须走 setHtml：setDefaultStyleSheet 对 setMarkdown 不生效，
+    # 深色主题下文字会退成白色，画在白底上就是白底白字。
+    header_doc.setHtml(_markdown_to_styled_html(header_markdown))
     header_doc.setTextWidth(content_width)
     header_height = int(header_doc.size().height()) + padding * 2
 
@@ -170,7 +194,9 @@ def _build_share_image(candidate, game_name: str, analysis: GuideAnalysis | None
             "h1,h2,h3{color:#1677ff;margin:18px 0 8px 0;}"
             "p{margin:0 0 12px 0;} li{margin-bottom:5px;} strong{color:#111827;}"
         )
-        analysis_doc.setMarkdown("## AI辅助分析\n\n" + analysis_content + "\n\n---\n\n*仅供参考，最终以原视频为准。*")
+        # 同上：样式表只对 setHtml 生效，且显式换行以保留 Markdown 段落结构。
+        analysis_markdown = "## AI辅助分析\n\n" + analysis_content + "\n\n---\n\n*仅供参考，最终以原视频为准。*"
+        analysis_doc.setHtml(_markdown_to_styled_html(analysis_markdown))
         analysis_doc.setTextWidth(content_width)
         analysis_height = int(analysis_doc.size().height()) + padding * 2
 

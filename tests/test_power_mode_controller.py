@@ -134,6 +134,8 @@ def test_scheduler_switches_power_mode_before_starting_thread():
     order = []
     fake = SimpleNamespace(
         _power_mode_restore_pending=False,
+        # 前台宏试运行守卫：未在播放时不应拦截调度提交。
+        _manual_macro_playback_busy=lambda: False,
         _activate_scheduler_power_mode=lambda: order.append("game-mode"),
         _restore_scheduler_power_mode=lambda: order.append("office-mode"),
         scheduler=SimpleNamespace(

@@ -3,6 +3,7 @@ import unittest
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from calendar_notification_service import CalendarNotificationService, build_summary_template
 from config_service import ConfigService
@@ -42,6 +43,11 @@ class CalendarNotificationServiceTests(unittest.TestCase):
         self.config.load_all()
         self.messages = []
         self.now = datetime(2026, 7, 17, 9, 0)
+        # 通知内容只测试模板/去重逻辑；AI 汇总会访问外部 LLM 接口，
+        # 必须打桩回落到 build_summary_template，避免真实网络调用。
+        self.ai_patch = patch("ai_analyzer.summarize_updates", return_value="")
+        self.ai_patch.start()
+        self.addCleanup(self.ai_patch.stop)
         self.service = CalendarNotificationService(
             self.config, now=lambda: self.now, send_markdown=lambda text: not self.messages.append(text)
         )

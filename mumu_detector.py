@@ -293,6 +293,7 @@ def list_vm_instances(install: MuMuInstallation) -> list[MuMuVMInstance]:
         result = subprocess.run(
             [str(install.manager_path), "info", "--vmindex", "all"],
             capture_output=True, text=True, timeout=15,
+            encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         if result.returncode != 0:

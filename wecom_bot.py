@@ -195,52 +195,80 @@ def push_failure(
     ai_diagnosis: str = "",
     unfinished_tasks: list[dict] | None = None,
     diagnostic_tasks: list[dict] | None = None,
+    ai_enabled: bool | None = None,
 ) -> bool:
-    """Send one aggregate failure/timeout/unfinished/diagnostic notification."""
+    """Send one aggregate failure/timeout/unfinished/diagnostic notification.
+
+    ai_enabled: 是否启用 AI 分析（None = 按 ai_diagnosis 是否为空推断）。
+        启用时推送只带截图附件 + AI 结论，不再附带日志原文；未启用时保留日志行。
+    """
     failed_tasks = list(failed_tasks or [])
     timeout_tasks = list(timeout_tasks or [])
     unfinished_tasks = list(unfinished_tasks or [])
     diagnostic_tasks = list(diagnostic_tasks or [])
+    if ai_enabled is None:
+        ai_enabled = bool(ai_diagnosis)
     lines = []
     screenshot_paths: list[str] = []
 
     def screenshot_suffix(item: dict) -> str:
-        path = str(item.get("debug_screenshot", "") or "").strip()
-        if not path:
-            return ""
-        if path not in screenshot_paths:
-            screenshot_paths.append(path)
-        return f"; screenshot: {Path(path).name}"
+        """把该任务的截图路径收进附件列表；返回写进正文的文件名。"""
+        names: list[str] = []
+        candidates = [item.get("debug_screenshot", "")]
+        candidates.extend(item.get("extra_screenshots", []) or [])
+        for raw in candidates:
+            path = str(raw or "").strip()
+            if not path:
+                continue
+            if path not in screenshot_paths:
+                screenshot_paths.append(path)
+            names.append(Path(path).name)
+        return f"; screenshot: {', '.join(names)}" if names else ""
 
     for item in failed_tasks:
         name = item.get("game_name", "unknown")
         task = item.get("task_name", "task")
         detail = item.get("failed") or item.get("error_lines") or ["process failed"]
         detail_text = "; ".join(str(value).strip() for value in detail[:3] if str(value).strip())
-        lines.append(f"> {name} / {task}: {detail_text or 'process failed'}{screenshot_suffix(item)}")
+        if ai_enabled:
+            # 启用 AI 分析时不再把日志原文推给用户，只留截图附件 + AI 分析
+            lines.append(f"> {name} / {task}: failed{screenshot_suffix(item)}")
+        else:
+            lines.append(f"> {name} / {task}: {detail_text or 'process failed'}{screenshot_suffix(item)}")
     for item in timeout_tasks:
         name = item.get("game_name", "unknown")
         task = item.get("task_name", "task")
         detail = item.get("failed") or item.get("error_lines") or []
         detail_text = "; ".join(str(value).strip() for value in detail[:3] if str(value).strip())
-        suffix = f"; log: {detail_text}" if detail_text else ""
-        lines.append(f"> {name} / {task}: timeout{suffix}{screenshot_suffix(item)}")
+        if ai_enabled:
+            lines.append(f"> {name} / {task}: timeout{screenshot_suffix(item)}")
+        else:
+            suffix = f"; log: {detail_text}" if detail_text else ""
+            lines.append(f"> {name} / {task}: timeout{suffix}{screenshot_suffix(item)}")
     for item in unfinished_tasks:
         detail = item.get("error_lines") or item.get("diagnostics") or []
         detail_text = "; ".join(str(value).strip() for value in detail[:3] if str(value).strip())
-        suffix = f"; log: {detail_text}" if detail_text else " (not started)"
-        lines.append(
-            f"> {item.get('game_name', 'unknown')} / {item.get('task_name', 'task')}: "
-            f"not completed{suffix}{screenshot_suffix(item)}"
-        )
+        head = (f"> {item.get('game_name', 'unknown')} / {item.get('task_name', 'task')}: "
+                f"not completed")
+        if ai_enabled:
+            lines.append(f"{head}{screenshot_suffix(item)}")
+        else:
+            suffix = f"; log: {detail_text}" if detail_text else " (not started)"
+            lines.append(f"{head}{suffix}{screenshot_suffix(item)}")
     if not lines:
         lines.append("> unknown task failure")
+    diagnosis_lines = ""
+    if ai_diagnosis:
+        quoted = "\n".join(
+            f"> {line}" for line in str(ai_diagnosis).strip().splitlines() if line.strip()
+        )
+        diagnosis_lines = f"\n\n> AI 诊断：\n{quoted}"
     content = (
         f"## Daily game script failure report {time.strftime('%Y/%m/%d')}\n"
         f"Completed: **{len(succeeded_games)}/{total}**\n\n"
         f"**<font color=\"warning\">Failure, timeout, unfinished, or log anomaly</font>**\n"
         + "\n".join(lines)
-        + (f"\n\n> AI diagnosis:\n> {ai_diagnosis}" if ai_diagnosis else "")
+        + diagnosis_lines
     )
     ok = _send_markdown(content, attachments=screenshot_paths)
     task_names = [
