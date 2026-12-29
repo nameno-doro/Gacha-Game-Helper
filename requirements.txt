@@ -4,3 +4,4 @@ bilibili-api-python==17.4.2
 pystray>=0.19
 Pillow>=10
 py7zr>=0.20
+curl_cffi>=0.16
