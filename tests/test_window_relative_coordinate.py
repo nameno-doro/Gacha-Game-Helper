@@ -604,5 +604,114 @@ class WindowFindAndActivateTests(unittest.TestCase):
         self.assertIn("fg", actions)
 
 
+class PlayerStartWindowSizeToleranceTests(unittest.TestCase):
+    """Player.start 窗口尺寸校验的容差放宽（±10%）。
+
+    背景：旧逻辑要求窗口客户区与录制尺寸像素级相等，窗口被意外拖动/拉伸后
+    （如雷神加速器 1533×957 → 1530×957）宏会彻底无法运行。
+    """
+
+    def _info(self, width=1533, height=957):
+        return type("Info", (), dict(
+            screen_width=2560, screen_height=1600, width=width, height=height,
+            dpi=144, title="雷神加速器", process_name="leigod.exe",
+            class_name="Chrome_WidgetWin_1", window_left=0, window_top=0,
+        ))()
+
+    def _player(self, info):
+        from macro_engine.player import MacroPlayer
+        player = MacroPlayer()
+        player.guard.foreground = lambda: info
+        player.guard.matches = lambda i, t: (True, "")
+        player._play_single = lambda m, s: False
+        return player
+
+    def _macro(self, width=1533, height=957):
+        meta = MacroMeta(id="m", name="m", game_id="bd2",
+                         coordinate_mode="window_relative",
+                         window_width=width, window_height=height,
+                         screen_width=2560, screen_height=1600, dpi=144)
+        return Macro(meta, [MacroAction("mouse_down", 0, x=10, y=10, button="left", relative=True)])
+
+    def _run(self, player, macro):
+        ok, msg = player.start(macro)
+        if player._thread:
+            player._thread.join(timeout=1.0)
+        return ok, msg
+
+    def test_exact_size_allowed(self):
+        """尺寸完全一致 → 允许运行。"""
+        player = self._player(self._info(1533, 957))
+        ok, _ = self._run(player, self._macro())
+        self.assertTrue(ok)
+
+    def test_small_deviation_allowed(self):
+        """宽度少 3px（1530 vs 1533，偏差 0.2%）→ 允许运行，不再拒绝。"""
+        player = self._player(self._info(1530, 957))
+        ok, _ = self._run(player, self._macro())
+        self.assertTrue(ok)
+
+    def test_within_tolerance_boundary_allowed(self):
+        """偏差约 9.9%（1533 → 1685）→ 仍在 ±10% 内，允许运行。"""
+        player = self._player(self._info(1685, 957))
+        ok, _ = self._run(player, self._macro())
+        self.assertTrue(ok)
+
+    def test_exceeds_tolerance_blocked(self):
+        """宽度超出 10%（1533 → 1700，偏差 10.9%）→ 拒绝并提示重录。"""
+        player = self._player(self._info(1700, 957))
+        ok, msg = self._run(player, self._macro())
+        self.assertFalse(ok)
+        self.assertIn("偏差超过", msg)
+        self.assertIn("1700x957", msg)
+
+    def test_missing_recorded_size_skips_check(self):
+        """录制尺寸缺失（旧宏文件 window_width=0）→ 跳过校验，保持旧行为。"""
+        player = self._player(self._info(1024, 768))
+        ok, _ = self._run(player, self._macro(width=0, height=0))
+        self.assertTrue(ok)
+
+
+class ScalePointTests(unittest.TestCase):
+    """_scale_point：窗口尺寸变化时窗口相对坐标的等比映射。"""
+
+    def _meta(self, mode="window_relative", w=1533, h=957):
+        return MacroMeta(id="m", name="m", game_id="g",
+                         coordinate_mode=mode, window_width=w, window_height=h)
+
+    def test_same_size_returns_original(self):
+        """尺寸一致 → 原样返回，不做任何取整误差引入。"""
+        from macro_engine.player import MacroPlayer
+        action = MacroAction("mouse_down", 0, x=433, y=498, relative=True)
+        self.assertEqual(MacroPlayer._scale_point(action, self._meta(), (1533, 957)), (433, 498))
+
+    def test_scales_proportionally(self):
+        """尺寸放大一倍 → 坐标等比放大一倍。"""
+        from macro_engine.player import MacroPlayer
+        action = MacroAction("mouse_down", 0, x=400, y=300, relative=True)
+        self.assertEqual(MacroPlayer._scale_point(action, self._meta(w=1000, h=1000), (2000, 2000)), (800, 600))
+
+    def test_small_deviation_scales_slightly(self):
+        """宽 1533 → 1530（-3px）→ x 坐标按比例微缩。"""
+        from macro_engine.player import MacroPlayer
+        action = MacroAction("mouse_down", 0, x=433, y=498, relative=True)
+        sx, sy = MacroPlayer._scale_point(action, self._meta(), (1530, 957))
+        self.assertEqual(sx, round(433 * 1530 / 1533))
+        self.assertEqual(sy, 498)
+
+    def test_absolute_mode_not_scaled(self):
+        """绝对坐标模式不缩放（坐标语义是屏幕像素，与窗口尺寸无关）。"""
+        from macro_engine.player import MacroPlayer
+        action = MacroAction("mouse_move", 0, x=400, y=300, relative=False)
+        self.assertEqual(MacroPlayer._scale_point(action, self._meta(mode="absolute"), (2000, 2000)), (400, 300))
+
+    def test_missing_size_returns_original(self):
+        """录制尺寸或当前尺寸缺失 → 原样返回，避免除零。"""
+        from macro_engine.player import MacroPlayer
+        action = MacroAction("mouse_down", 0, x=400, y=300, relative=True)
+        self.assertEqual(MacroPlayer._scale_point(action, self._meta(w=0, h=0), (2000, 2000)), (400, 300))
+        self.assertEqual(MacroPlayer._scale_point(action, self._meta(), None), (400, 300))
+
+
 if __name__ == "__main__":
     unittest.main()

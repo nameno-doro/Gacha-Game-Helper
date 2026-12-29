@@ -3,7 +3,7 @@ import ctypes
 import os
 import shlex
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from config_service import ConfigService
@@ -81,6 +81,38 @@ class GameEntry:
 
     def display_status(self) -> str:
         return "已启用" if self.enabled else "已禁用"
+
+
+# ---------------------------------------------------------------------------
+# Config → dataclass 转换（容错）
+# ---------------------------------------------------------------------------
+def game_entry_kwargs(factory: type, item: dict) -> dict:
+    """把一条 games.json 配置过滤成 game_factory 可接受的构造参数。
+
+    背景：``games.json`` 是用户可编辑、且会被在线导入/向导/registry 反复写入的
+    数据文件，容易出现「配置里有、dataclass 里没有」的字段（例如 registry 的
+    ``post_import_advice`` 提示列表被误写进游戏条目）。旧实现直接
+    ``factory(**item)``，一个多余字段就抛 ``TypeError``，导致整个游戏库加载失败、
+    界面只剩一条异常日志。
+
+    这里按 dataclass 声明的字段做白名单过滤，多余字段丢弃但不删除磁盘数据，
+    保证配置可读、界面可用。非 dataclass 工厂（测试替身等）原样返回。
+
+    Args:
+        factory: 目标类型（通常是 ``GameEntry``），需为 dataclass。
+        item: 来自 ``games.json`` 的单条游戏配置字典。
+
+    Returns:
+        仅包含 ``factory`` 已知字段的 kwargs 字典。
+    """
+    if not isinstance(item, dict):
+        return {}
+    try:
+        known = {f.name for f in fields(factory)}
+    except TypeError:
+        # 非 dataclass：无法静态获知字段，保持旧行为。
+        return dict(item)
+    return {key: value for key, value in item.items() if key in known}
 
 
 # ---------------------------------------------------------------------------

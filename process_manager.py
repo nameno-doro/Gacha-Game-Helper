@@ -641,6 +641,21 @@ def find_launch_target(game) -> tuple[Optional[Path], str]:
     return candidates[0], "auto"
 
 
+def _target_within(target: Path, root: Path) -> bool:
+    """Return True when target lives inside root (Windows-safe, case-insensitive).
+
+    The legacy launch path can receive an absolute launch_file whose casing
+    differs from the recorded project folder; compare normalized absolute
+    paths so the project-bundled runtime is still selected in that case.
+    """
+    try:
+        common = os.path.commonpath(
+            [os.path.abspath(str(target)), os.path.abspath(str(root))]
+        )
+    except (ValueError, OSError):
+        return False
+    return os.path.normcase(common) == os.path.normcase(os.path.abspath(str(root)))
+
 
 def parse_launch_args(raw_args: str) -> list[str]:
     import shlex
@@ -734,7 +749,10 @@ def _launch_macro_failure_is_retryable(message: str) -> bool:
     permanent_markers = (
         "宏文件加载失败",
         "当前屏幕分辨率与录制环境不一致",
+        # 窗口尺寸不再要求完全一致：偏差超容差时提示“偏差超过 N%”，
+        # 保留旧文案是为了兼容历史宏/日志里的失败原因。
         "当前窗口客户区尺寸与录制环境不一致",
+        "偏差超过",
         "当前窗口 DPI 与录制环境不一致",
         "窗口位置已移动",
     )
@@ -991,7 +1009,24 @@ def launch_script(
             cmd = [adapter_spec.program, *adapter_spec.arguments]
             cwd = adapter_spec.working_directory or str(target.parent)
         else:
-            cmd = [sys.executable, str(target), *extra_args] if suffix == ".py" else [str(target), *extra_args]
+            if suffix == ".py":
+                # 第三方 Python 项目通常把依赖装在自带运行时里（.venv / venv /
+                # bundled python）。旧链路若直接用总控台的 sys.executable，项目会
+                # 导入到错误的同名包（例如系统 Python 里缺 ok.ui 的 ok），导致脚本
+                # 启动即崩。这里优先使用探测到的项目运行时，找不到才回退。
+                interpreter = sys.executable
+                runtime = getattr(probe, "runtime", None) if probe is not None else None
+                candidate = str(getattr(runtime, "executable", "") or "")
+                if (
+                    candidate
+                    and getattr(runtime, "kind", "") != "system-python"
+                    and Path(candidate).is_file()
+                    and _target_within(target, game_root)
+                ):
+                    interpreter = candidate
+                cmd = [interpreter, str(target), *extra_args]
+            else:
+                cmd = [str(target), *extra_args]
             cwd = str(target.parent)
         if suffix == ".py":
             # Drain output on a background reader so a short-lived script can

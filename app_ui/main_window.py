@@ -42,6 +42,7 @@ from app_ui.guide_library import ExcludedGuidesDialog, GuideCard, GuideDetailDia
 from app_ui.setting_cards import CollapsibleChannelCard, CollapsiblePanel, ControlSettingCard
 from macro_engine.storage import load_macro
 from macro_service import MacroService
+from manual_macro_runner import ManualMacroRunner
 from online_import_service import OnlineImportService, RepositoryCandidate
 import script_adapters
 import power_mode_controller
@@ -121,6 +122,34 @@ def calendar_event_blocks_scheduling(event) -> bool:
     return str(getattr(event, "event_type", "") or "").strip() in ("version", "maintenance")
 
 
+def should_schedule_daily_retry(
+    *,
+    is_daily_auto_run: bool,
+    retry_enabled: bool,
+    retry_used: bool,
+    retry_task_count: int,
+) -> bool:
+    """判断本轮调度结束后是否还要再跑一轮失败重试。
+
+    "失败/超时后自动重试"的语义是每日首轮结束后**再跑一次**，
+    而不是只要还失败就无限续跑。重试轮本身必须消费掉这个预算，
+    否则重试轮写入的 last_failed_tasks 会再次触发新一轮重试
+    （2026-11-19 实际跑了 3 轮：08:05 → 09:06 → 09:58）。
+
+    Args:
+        is_daily_auto_run: 本轮是否为每日自动调度（手动启动不重试）。
+        retry_enabled: 设置里的"失败/超时后自动重试"开关是否打开。
+        retry_used: 今天的重试预算是否已被重试轮消费。
+        retry_task_count: 本轮终态失败/超时任务解析出的可重试任务数。
+
+    Returns:
+        True 表示需要立即提交一轮重试，否则 False。
+    """
+    if not is_daily_auto_run or not retry_enabled or retry_used:
+        return False
+    return retry_task_count > 0
+
+
 class NoWheelComboBox(QComboBox):
     """避免浏览表格时滚轮误改下拉框值。"""
 
@@ -151,6 +180,8 @@ class MainWindow(FluentWindow):
     online_import_finished = Signal(bool, str)
     update_check_finished = Signal(list)
     update_finished = Signal(bool, str)
+    # 脚本更新进度：percent（0~100，-1 表示不确定进度）+ 状态文案
+    update_progress = Signal(int, str)
     calendar_reminder_finished = Signal(str)
     notification_finished = Signal(str)
     tray_show_requested = Signal()
@@ -160,10 +191,16 @@ class MainWindow(FluentWindow):
     code_sync_finished = Signal(str)
     guide_query_finished = Signal(str, object, str)
     guide_titles_ready = Signal()
+    calendar_guide_search_finished = Signal(str)
     manual_launch_finished = Signal(str, bool, str)
+    # 宏库手动试运行（不经过调度器）的终态：game_name, macro_name, status, detail,
+    # 最后一个参数是运行体引用，用于忽略迟到的旧终态。
+    manual_macro_finished = Signal(str, str, str, str, object)
     bili_qr_ready = Signal(bytes)
     bili_qr_status = Signal(str)
     bili_qr_finished = Signal(bool, str)
+    # 后台 MuMu 检测线程跨线程回主线程弹窗（QTimer.singleShot 在后台线程不触发）
+    mumu_config_ready = Signal(str, str, object, object, object)  # game_id, game_name, install, instances, on_configured
 
     def __init__(self, base_dir: Path, game_factory: type) -> None:
         super().__init__()
@@ -183,14 +220,22 @@ class MainWindow(FluentWindow):
         self._shutdown_scheduled = False
         self._power_mode_restore_pending = False
         self._daily_retry_tasks: list[TaskRequest] = []
+        # 每日失败重试预算：记录"今天已经跑过重试轮"的日期，
+        # 保证首轮失败后只重试一次，而不是无限续跑。
+        self._daily_retry_used_date = ""
         self._last_calendar_trigger_date = ""
+        self._last_calendar_trigger_scan_at: datetime | None = None
         self._last_status_reset_date = ""
         self._run_log_baselines: dict[str, dict] = {}
         self._manual_launch_handles: list[object] = []
+        # 宏库手动试运行体：运行期间"暂停播放/停止播放"直接作用于它。
+        # 它不进入调度器，因此结束后不会触发游戏/模拟器的收尾清理。
+        self._manual_macro_runner: ManualMacroRunner | None = None
         self._loading_games = False
         self.runtime_status: dict[str, str] = {}
         self.version_status: dict[str, str] = {}
         self._quitting = False
+        self._update_running = False
         self._calendar_syncing = False
         self._code_syncing = False
         self._bili_qr_login_running = False
@@ -222,6 +267,7 @@ class MainWindow(FluentWindow):
         self.online_import_finished.connect(self._on_online_import_finished)
         self.update_check_finished.connect(self._on_update_check_finished)
         self.update_finished.connect(self._on_update_finished)
+        self.update_progress.connect(self._on_update_progress)
         self.calendar_reminder_finished.connect(self._on_calendar_reminder_finished)
         self.notification_finished.connect(self._on_notification_finished)
         self.tray_show_requested.connect(self._show_window)
@@ -231,10 +277,13 @@ class MainWindow(FluentWindow):
         self.code_sync_finished.connect(self._on_code_sync_finished)
         self.guide_query_finished.connect(self._on_guide_query_finished)
         self.guide_titles_ready.connect(self._reload_local_guide_candidates)
+        self.calendar_guide_search_finished.connect(self._on_calendar_guide_search_finished)
         self.manual_launch_finished.connect(self._on_manual_launch_finished)
+        self.manual_macro_finished.connect(self._on_manual_macro_finished)
         self.bili_qr_ready.connect(self._on_bili_qr_ready)
         self.bili_qr_status.connect(self._on_bili_qr_status)
         self.bili_qr_finished.connect(self._on_bili_qr_finished)
+        self.mumu_config_ready.connect(self._on_mumu_config_ready)
         self.reload_data()
         self.tray_available = self.tray.start()
         self.tray_status_label.setText("托盘状态：可用" if self.tray_available else f"托盘状态：{self.tray.error}")
@@ -361,6 +410,17 @@ class MainWindow(FluentWindow):
         self.online_progress_bar.setTextVisible(True)
         self.online_progress_bar.setVisible(False)
         game_tools_card.content.addWidget(self.online_progress_bar)
+        # 脚本更新进度区：状态文案 + 进度条，更新期间可见，完成 2.5 秒后自动隐藏。
+        self.update_status_label = BodyLabel("", self.games_page)
+        self.update_status_label.setWordWrap(True)
+        self.update_status_label.setVisible(False)
+        game_tools_card.content.addWidget(self.update_status_label)
+        self.update_progress_bar = QProgressBar(self.games_page)
+        self.update_progress_bar.setRange(0, 0)
+        self.update_progress_bar.setFormat("脚本更新中…")
+        self.update_progress_bar.setTextVisible(True)
+        self.update_progress_bar.setVisible(False)
+        game_tools_card.content.addWidget(self.update_progress_bar)
         self.games_page.content.addWidget(game_tools_card)
         self.games_table = TableWidget(self.games_page)
         self.games_table.setColumnCount(5)
@@ -473,7 +533,7 @@ class MainWindow(FluentWindow):
         game_content_card.content.addWidget(game_splitter, 1)
         self.games_page.content.addWidget(game_content_card, 1)
 
-        self.macros_page = ScrollablePage("宏库", "前台输入宏。运行前会验证目标窗口、分辨率和 DPI。")
+        self.macros_page = ScrollablePage("宏库", "前台输入宏。运行前会验证目标窗口、分辨率和 DPI；窗口尺寸允许 ±10% 偏差并自动等比映射坐标；手动运行不受调度器管理，结束后不会关闭游戏。")
         macro_action_card = SectionCard("宏操作", "宏按游戏分组并依照顺序加入计划任务", self.macros_page)
         macro_tools = QHBoxLayout()
         self.record_macro_btn = PrimaryPushButton(FluentIcon.CAMERA, "录制宏", self.macros_page)
@@ -756,6 +816,9 @@ class MainWindow(FluentWindow):
         scheduler_group = SettingCardGroup("常规调度", self.settings_page)
         self.timeout_input = QSpinBox(scheduler_group)
         self.timeout_input.setRange(1, 1440)
+        # 日志多久没有新增就认定脚本卡死：先截图，再把截图和 AI 诊断推给用户
+        self.stall_input = QSpinBox(scheduler_group)
+        self.stall_input.setRange(0, 120)
         self.concurrent_input = QSpinBox(scheduler_group)
         self.concurrent_input.setRange(1, 16)
         schedule_time_widget = QWidget(scheduler_group)
@@ -798,6 +861,13 @@ class MainWindow(FluentWindow):
             parent=scheduler_group,
         )
         scheduler_group.addSettingCard(ControlSettingCard(FluentIcon.SETTING, "脚本超时（分钟）", "单个脚本允许的最长运行时间", self.timeout_input, scheduler_group))
+        scheduler_group.addSettingCard(ControlSettingCard(
+            FluentIcon.SYNC,
+            "无响应判定（分钟）",
+            "脚本日志这么久没有新增就认为卡死：先截图，再终结脚本并推送截图与 AI 诊断；设为 0 关闭该检测",
+            self.stall_input,
+            scheduler_group,
+        ))
         scheduler_group.addSettingCard(ControlSettingCard(FluentIcon.SETTING, "最大并发（任务数）", "同时运行的脚本任务数量", self.concurrent_input, scheduler_group))
         scheduler_group.addSettingCard(ControlSettingCard(FluentIcon.CALENDAR, "每日自启动时间", "关闭每日自动启动开关则不会触发", schedule_time_widget, scheduler_group))
         scheduler_group.addSettingCard(self.auto_start_check)
@@ -1088,7 +1158,15 @@ class MainWindow(FluentWindow):
     @safe_slot
     def reload_data(self) -> None:
         config = self.service.load_all()
-        self.games = sorted((self.game_factory(**item) for item in config["games"]), key=lambda game: game.daily_order)
+        # games.json 可能带 dataclass 不认识的字段（例如 registry 的
+        # post_import_advice）。直接 **item 会抛 TypeError 让整个游戏库加载失败，
+        # 因此这里先按 GameEntry 字段白名单过滤。
+        from launcher import game_entry_kwargs
+
+        self.games = sorted(
+            (self.game_factory(**game_entry_kwargs(self.game_factory, item)) for item in config["games"]),
+            key=lambda game: game.daily_order,
+        )
         self.version_status = {
             game.id: self._format_script_version(game)
             for game in self.games
@@ -1175,7 +1253,13 @@ class MainWindow(FluentWindow):
 
     @staticmethod
     def _format_script_version(game: object) -> str:
-        """Format persisted script-version metadata for the game-library column."""
+        """Format persisted script-version metadata for the game-library column.
+
+        已禁用或仅追踪的动态游戏不参与调度，也不显示版本更新提示，
+        避免用户看到一堆用不到的脚本在喊「可更新」。
+        """
+        if not getattr(game, "enabled", True) or getattr(game, "tracking_only", False):
+            return "-"
         current = str(getattr(game, "script_version", "") or "").strip()
         latest = str(getattr(game, "script_latest_version", "") or "").strip()
         status = str(getattr(game, "script_version_status", "") or "").strip()
@@ -1215,9 +1299,8 @@ class MainWindow(FluentWindow):
         if not instances:
             return
         game_name = next((g.name for g in self.games if g.id == game_id), game_id)
-        # 用 QTimer 把弹窗调度到主线程（避免 Qt 线程安全问题）
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(0, lambda: self._show_mumu_dialog(game_id, game_name, install, instances))
+        # 跨线程回到主线程弹窗：Signal 是线程安全的，QTimer.singleShot 在后台线程不触发
+        self.mumu_config_ready.emit(game_id, game_name, install, instances, None)
 
     @safe_slot
     def start_checked(self, excluded_game_ids: set[str] | None = None,
@@ -1412,6 +1495,11 @@ class MainWindow(FluentWindow):
 
     def _begin_run_with_power_mode(self, tasks: list[TaskRequest]) -> bool:
         """Switch before the scheduler thread starts and roll back on rejection."""
+        # 前台宏独占输入流：宏库手动试运行还没结束时不再接受调度任务，
+        # 否则调度器里的脚本会和手动宏抢键盘鼠标。
+        if self._manual_macro_playback_busy():
+            self.log_view.appendPlainText("宏库手动试运行仍在播放，已拒绝本次调度提交")
+            return False
         restore_was_pending = self._power_mode_restore_pending
         self._activate_scheduler_power_mode()
         try:
@@ -2092,7 +2180,15 @@ class MainWindow(FluentWindow):
     def _on_update_check_finished(self, results: list) -> None:
         checked_at = datetime.now().isoformat(timespec="seconds")
         persisted: dict[str, dict] = {}
+        game_by_id = {game.id: game for game in self.games}
         for game_id, info in results:
+            game = game_by_id.get(game_id)
+            if game is not None and (
+                not getattr(game, "enabled", True) or getattr(game, "tracking_only", False)
+            ):
+                # 禁用/仅追踪的游戏不参与更新检查，也不清空它原有的版本记录：
+                # 用户重新启用后可直接看到上次结果。
+                continue
             status = info.get("status", "error")
             values = {
                 "script_version_status": status,
@@ -2109,7 +2205,8 @@ class MainWindow(FluentWindow):
                 values["script_version"] = ""
                 values["script_latest_version"] = ""
             persisted[game_id] = values
-        self.library.update_version_info(persisted)
+        if persisted:
+            self.library.update_version_info(persisted)
         self.reload_data()
         self._info("更新检查完成", "版本结果已显示在游戏库")
 
@@ -2119,14 +2216,47 @@ class MainWindow(FluentWindow):
         if game is None or not game.github_repo:
             self._info("无法更新", "该游戏没有配置 GitHub 仓库")
             return
+        if self._update_running:
+            self._info("更新正在进行", "请等待当前脚本更新完成后再试")
+            return
         if QMessageBox.question(self, "确认更新", "更新会覆盖脚本文件，并保留配置的更新排除项。连接 GitHub 时请启用可用代理。") != QMessageBox.StandardButton.Yes:
             return
+        self._begin_update_ui(game)
         threading.Thread(target=self._update_worker, args=(game,), daemon=True, name="game-update").start()
+
+    def _begin_update_ui(self, game: object) -> None:
+        """进入更新状态：置忙标记、显示进度区并写入起始日志。"""
+        self._update_running = True
+        self.update_status_label.setText(f"正在更新 {game.name} …")
+        self.update_status_label.setVisible(True)
+        self.update_progress_bar.setRange(0, 0)
+        self.update_progress_bar.setFormat("脚本更新准备中…")
+        self.update_progress_bar.setVisible(True)
+        self.log_view.appendPlainText(f"[脚本更新] 开始更新 {game.name}（{game.github_repo}）")
+        self.overview_status.setText(f"脚本更新中：{game.name}")
+
+    def _on_update_progress(self, percent: int, message: str) -> None:
+        """主线程接收更新进度：刷新文案与进度条，并写一条日志。"""
+        self.update_status_label.setText(message)
+        if percent < 0:
+            # -1 表示进度不确定（下载大文件、重试镜像时）：切回忙碌动画。
+            self.update_progress_bar.setRange(0, 0)
+            self.update_progress_bar.setFormat("脚本更新中…")
+        else:
+            self.update_progress_bar.setRange(0, 100)
+            self.update_progress_bar.setValue(max(0, min(100, percent)))
+            self.update_progress_bar.setFormat("脚本更新 %p%")
+        self.log_view.appendPlainText(f"[脚本更新] {message}")
 
     def _update_worker(self, game: object) -> None:
         try:
             import updater
-            ok, message = updater.update_game(game, game.github_repo, game.update_exclude)
+            ok, message = updater.update_game(
+                game,
+                game.github_repo,
+                game.update_exclude,
+                progress=lambda percent, text: self.update_progress.emit(percent, text),
+            )
             if ok:
                 version = str(getattr(game, "script_version", "") or "").strip()
                 if not version:
@@ -2146,10 +2276,39 @@ class MainWindow(FluentWindow):
             self.update_finished.emit(False, str(exc))
 
     def _on_update_finished(self, ok: bool, message: str) -> None:
-        self.log_view.appendPlainText(f"更新：{message}")
+        was_running = self._update_running
+        self._update_running = False
+        self.log_view.appendPlainText(f"[脚本更新] 更新{'成功' if ok else '失败'}：{message}")
+        if not was_running and self.update_progress_bar.isHidden():
+            # 该信号也被「检查更新」失败路径复用；此时没有展示更新进度区，
+            # 只写日志+提示，避免显示一条无来源的「脚本更新失败」。
+            self._info("更新完成" if ok else "更新失败", message)
+            return
+        self.update_progress_bar.setRange(0, 100)
         if ok:
+            self.update_progress_bar.setValue(100)
+            self.update_progress_bar.setFormat("脚本更新完成")
+            self.update_status_label.setText("脚本更新完成")
             self.reload_data()
+        else:
+            self.update_progress_bar.setFormat("脚本更新失败")
+            self.update_status_label.setText(f"脚本更新失败：{message}")
+        self._restore_overview_status()
+        # 完成/失败提示保留 2.5 秒后隐藏，避免残留误导。
+        QTimer.singleShot(2500, self._hide_update_progress)
         self._info("更新完成" if ok else "更新失败", message)
+
+    def _restore_overview_status(self) -> None:
+        """更新结束后恢复概览页的状态文案，避免覆盖调度器的实时状态。"""
+        if self.scheduler.is_running():
+            self.overview_status.setText("调度器：运行中")
+        else:
+            self.overview_status.setText("调度器：空闲")
+
+    def _hide_update_progress(self) -> None:
+        """隐藏进度区（更新结束后延时调用）。"""
+        self.update_progress_bar.setVisible(False)
+        self.update_status_label.setVisible(False)
 
     def _show_script_import_advice(
         self,
@@ -2465,23 +2624,32 @@ class MainWindow(FluentWindow):
         # 异步运行检测避免阻塞 UI
         def _detect():
             import mumu_detector
-            install = mumu_detector.detect_installation()
-            if install is None:
-                return  # 未检测到，静默跳过
-            instances = mumu_detector.list_vm_instances(install)
-            if not instances:
-                return  # 无可用实例，静默跳过
-
-            # 用 QTimer 把弹窗调度到主线程（避免 Qt 线程安全问题）
-            from PySide6.QtCore import QTimer
-            QTimer.singleShot(
-                0,
-                lambda: self._show_mumu_dialog(
+            try:
+                install = mumu_detector.detect_installation()
+                if install is None:
+                    return  # 未检测到，静默跳过
+                if not getattr(install, "manager_path", None):
+                    return
+                instances = mumu_detector.list_vm_instances(install)
+                if not instances:
+                    return  # 无可用实例，静默跳过
+                # 跨线程回到主线程弹窗：Signal 线程安全，QTimer.singleShot 在后台线程不触发
+                self.mumu_config_ready.emit(
                     game_id, game_name, install, instances, on_configured
-                ),
-            )
+                )
+            except Exception as exc:  # 检测异常不要静默吞掉
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(0, lambda: self._info(
+                    "MuMu 检测失败", str(exc)))
 
         threading.Thread(target=_detect, daemon=True).start()
+
+    def _on_mumu_config_ready(self, game_id: str, game_name: str,
+                              install: "mumu_detector.MuMuInstallation",
+                              instances: list,
+                              on_configured=None) -> None:
+        """Signal 槽（主线程）：收到后台检测结果后弹出 MuMu 配置对话框。"""
+        self._show_mumu_dialog(game_id, game_name, install, instances, on_configured)
 
     def _show_mumu_dialog(self, game_id: str, game_name: str,
                           install: mumu_detector.MuMuInstallation,
@@ -2680,6 +2848,7 @@ class MainWindow(FluentWindow):
 
     def _load_scheduler_settings(self, scheduler: dict) -> None:
         self.timeout_input.setValue(int(scheduler.get("timeout_minutes", 10)))
+        self.stall_input.setValue(int(scheduler.get("stall_timeout_minutes", 5)))
         self.concurrent_input.setValue(int(scheduler.get("max_concurrent_scripts", 2)))
         self.proxy_start_command_input.setText(str(scheduler.get("proxy_start_command", "") or ""))
         self.proxy_stop_command_input.setText(str(scheduler.get("proxy_stop_command", "") or ""))
@@ -2757,6 +2926,7 @@ class MainWindow(FluentWindow):
         provider_preset = AI_PROVIDER_PRESETS.get(provider, {})
         scheduler.update({
             "timeout_minutes": self.timeout_input.value(),
+            "stall_timeout_minutes": self.stall_input.value(),
             "max_concurrent_scripts": self.concurrent_input.value(),
             "proxy_start_command": self.proxy_start_command_input.text().strip(),
             "proxy_stop_command": self.proxy_stop_command_input.text().strip(),
@@ -3125,7 +3295,24 @@ class MainWindow(FluentWindow):
     # ---- 回放控制 ----
 
     def _toggle_pause_playback(self) -> None:
-        """切换宏回放暂停/继续状态，并更新按钮文案。"""
+        """切换宏回放暂停/继续状态，并更新按钮文案。
+
+        宏库手动试运行优先：它不经过调度器，暂停要落在独立的
+        ManualMacroRunner 上；没有手动运行时才控制调度器里的宏任务。
+        """
+        runner = self._manual_macro_runner
+        if runner is not None:
+            # 手动运行体存在时只作用于它：即使它刚结束，也不要落到
+            # 调度器分支去误改按钮文案或误停调度。
+            if not runner.running:
+                return
+            if runner.paused:
+                runner.resume()
+                self.pause_play_btn.setText("暂停播放")
+            else:
+                runner.pause()
+                self.pause_play_btn.setText("继续播放")
+            return
         if self.scheduler.is_macro_paused():
             self.scheduler.resume_macro()
             self.pause_play_btn.setText("暂停播放")
@@ -3134,7 +3321,14 @@ class MainWindow(FluentWindow):
             self.pause_play_btn.setText("继续播放")
 
     def _stop_playback(self) -> None:
-        """停止当前宏回放。"""
+        """停止当前宏回放（宏库手动试运行优先，其次调度器内的宏任务）。"""
+        runner = self._manual_macro_runner
+        if runner is not None:
+            # 同上：手动运行体优先，避免回退到 scheduler.stop() 误停调度。
+            if runner.running:
+                runner.stop("用户停止")
+                self.log_view.appendPlainText("已停止宏回放（游戏进程保持原状，未做清理）")
+            return
         if self.scheduler.stop_macro():
             self.log_view.appendPlainText("已停止宏回放")
         else:
@@ -3254,6 +3448,8 @@ class MainWindow(FluentWindow):
 
         @safe_slot 自动捕获异常并写入日志面板和 crash.log。
         宏播放要求前台窗口与录制时一致，否则会异步返回失败事件。
+        这里是"手动试运行"：不经过调度器，结束后不会关闭游戏或模拟器，
+        游戏保持原状由用户接管（见 manual_macro_runner 模块文档）。
         """
         row = self.macros_table.currentRow()
         if row < 0 or row >= len(getattr(self, "macro_entries", [])):
@@ -3275,17 +3471,93 @@ class MainWindow(FluentWindow):
         # 若不切换，MacroPlayer.start 的前台进程校验会因总控台进程不匹配而失败。
         activated = self._activate_target_game_window(entry.get("file", ""))
         if not activated:
-            self.log_view.appendPlainText("⚠ 未找到目标游戏窗口，请手动切换到游戏窗口后再播放")
-        tasks = [TaskRequest(game=game, task_name=entry.get("name", "宏"), kind="macro", macro_path=entry.get("file", ""), task_id=entry.get("id", ""), loop_count=loop_count, speed=speed, start_pos=start_pos)]
-        self._prepare_run(tasks)
-        if not self._begin_run_with_power_mode(tasks):
-            self._info("调度器忙碌", "已有调度任务正在提交或运行")
+            self.log_view.appendPlainText(
+                "⚠ 未找到目标游戏窗口。宏需要游戏窗口在前台，请手动打开游戏并切换到前台后再试"
+                "（手动试运行不会自动启动游戏）"
+            )
+        # 宏库手动试运行走独立通道：不进调度器，跑完不做关闭收尾，
+        # 游戏/模拟器保持原状交还给用户接管。
+        self._start_manual_macro_playback(entry, game, loop_count, speed, start_pos)
+
+    def _manual_macro_playback_busy(self) -> bool:
+        """当前是否有宏库手动试运行正在播放。"""
+        runner = self._manual_macro_runner
+        return bool(runner is not None and runner.running)
+
+    def _start_manual_macro_playback(
+        self,
+        entry: dict,
+        game,
+        loop_count: int,
+        speed: float,
+        start_pos: tuple[int, int] | None,
+    ) -> None:
+        """在独立通道启动宏回放，不经过 Scheduler，也不做任何收尾清理。
+
+        与调度器运行的差别（见 manual_macro_runner 模块文档）：结束后不关闭
+        游戏进程、不关闭模拟器实例、不执行 stop_pre_launch/stop_macro，
+        也不切换功率模式与发送调度通知，只负责前台宏回放本身。
+        """
+        if self._manual_macro_playback_busy():
+            self._info("宏正在播放", "请先停止当前宏回放再开始新的试运行")
             return
-        self._notify_scheduler_start(tasks)
+        runner = ManualMacroRunner(
+            self.base_dir / entry.get("file", ""),
+            loop_count=loop_count,
+            speed=speed,
+            start_pos=start_pos,
+        )
+        self._manual_macro_runner = runner
         params_desc = f"循环{loop_count if loop_count > 0 else '∞'}、{speed}x"
         if start_pos:
             params_desc += f"、起始({start_pos[0]},{start_pos[1]})"
-        self.log_view.appendPlainText(f"已提交播放宏：{entry.get('name', '宏')}（{params_desc}，请确保目标游戏窗口在前台）")
+        self.log_view.appendPlainText(
+            f"开始播放宏：{entry.get('name', '宏')}（{params_desc}，不受调度器管理，"
+            f"结束后不会关闭游戏）"
+        )
+        self.pause_play_btn.setText("暂停播放")
+        threading.Thread(
+            target=self._manual_macro_worker,
+            args=(runner, game.name, entry.get("name", "宏")),
+            daemon=True,
+            name="manual-macro-playback",
+        ).start()
+
+    def _manual_macro_worker(self, runner: ManualMacroRunner, game_name: str, macro_name: str) -> None:
+        """后台线程：启动回放并轮询到结束，只回报结果、不做任何进程清理。"""
+        try:
+            started, message = runner.start()
+            if not started:
+                self.manual_macro_finished.emit(game_name, macro_name, "failed", message, runner)
+                return
+            runner.run_until_finished()
+            status, detail = runner.result()
+        except Exception as exc:
+            status, detail = "failed", f"运行异常: {exc}"
+        self.manual_macro_finished.emit(game_name, macro_name, status, detail, runner)
+
+    def _on_manual_macro_finished(self, game_name: str, macro_name: str, status: str, detail: str, runner=None) -> None:
+        """UI 槽：手动宏回放结束后的日志输出与按钮复位。
+
+        终态信号会带上自己的运行体：若已有更新的试运行接管了
+        ``_manual_macro_runner``，这次迟到的结果只记日志、不抢状态。
+        """
+        if runner is not None and self._manual_macro_runner is not runner:
+            # 迟到的旧终态：只留一行日志，不抢状态、不改按钮。
+            self.log_view.appendPlainText(f"（忽略迟到的宏回放结果：{macro_name}）")
+            return
+        self._manual_macro_runner = None
+        self.pause_play_btn.setText("暂停播放")
+        if status == "success":
+            self.log_view.appendPlainText(
+                f"宏回放完成：{macro_name}（{game_name} 保持运行，未做关闭清理）"
+            )
+            return
+        if status == "stopped":
+            self.log_view.appendPlainText(f"已停止宏回放：{macro_name}（{detail}）")
+            return
+        self.log_view.appendPlainText(f"宏回放失败：{macro_name}（{detail}）")
+        self._info("宏回放失败", detail or "宏未完成回放")
 
     def _activate_target_game_window(self, macro_file: str) -> bool:
         """加载宏的录制签名，查找并激活目标游戏窗口到前台。
@@ -3699,7 +3971,8 @@ class MainWindow(FluentWindow):
         if not game_id:
             self._info("无法查询攻略", "请先选择游戏")
             return
-        if len(subject) < 2:
+        # 不设最少字数下限：单字角色名（如「诀」）也允许查询，只拦空输入。
+        if not subject:
             active_input.setFocus()
             self._info("无法查询攻略", "请输入角色或主题")
             return
@@ -3888,34 +4161,29 @@ class MainWindow(FluentWindow):
             # Queue only card-pool-like events; ordinary calendar activities
             # must not silently trigger media discovery.
             try:
-                from bili_guide_service import GuideDiscoveryService
+                from bili_guide_service import GuideDiscoveryService, is_pool_event, should_retry_trigger
                 guide_service = GuideDiscoveryService(self.base_dir)
                 for event in visible_events:
-                    event_text = f"{getattr(event, 'title', '')} {getattr(event, 'raw_text', '')}"
-                    is_pool = getattr(event, "ai_subtype", "") == "卡池开放" or (
-                        getattr(event, "event_type", "") == "activity"
-                        and re.search(r"卡池|招募|祈愿|唤取|寻访|抽取|召唤|构建|调度", event_text)
+                    # 与日历联动共用同一套卡池判定，避免两条路径口径不一致。
+                    if not is_pool_event(event):
+                        continue
+                    trigger_id = str(getattr(event, "dynamic_id", "") or "")
+                    if not trigger_id:
+                        continue
+                    # 已完成（成功/不适合检索）的事件不再重复检索，避免白白消耗 B 站请求。
+                    retry, _reason = should_retry_trigger(guide_service.get_trigger_status(trigger_id))
+                    if not retry:
+                        continue
+                    guide_service.enqueue(
+                        "calendar_event",
+                        trigger_id,
+                        game_id=str(event.game_id),
+                        event_snapshot=self._guide_event_snapshot(event),
                     )
-                    if is_pool and getattr(event, "dynamic_id", ""):
-                        guide_service.enqueue(
-                            "calendar_event",
-                            str(event.dynamic_id),
-                            game_id=str(event.game_id),
-                            event_snapshot={
-                                "dynamic_id": str(event.dynamic_id),
-                                "game_id": str(event.game_id),
-                                "event_type": str(getattr(event, "event_type", "activity")),
-                                "title": str(getattr(event, "title", "")),
-                                "raw_text": str(getattr(event, "raw_text", "")),
-                                "ai_subtype": str(getattr(event, "ai_subtype", "") or ""),
-                                "ai_summary": str(getattr(event, "ai_summary", "") or ""),
-                                "start_time": getattr(event, "start_time", None).isoformat() if getattr(event, "start_time", None) else None,
-                                "end_time": getattr(event, "end_time", None).isoformat() if getattr(event, "end_time", None) else None,
-                            },
-                        )
                 asyncio.run(guide_service.run_queue())
             except Exception as exc:
-                print("[GuideDiscovery] 入队失败：", str(exc)[:120])
+                # 过去这里只 print 到 stdout，GUI 启动时根本看不到，改为写进界面日志。
+                self.log_view.appendPlainText("[日历联动] 攻略图入队失败：" + str(exc)[:160])
             summary = self.calendar_notifications.push_new_event_summary(visible_events, tracker)
             config = self.service.load_all()
             tracker_state = config["state"].setdefault("bili_tracker", {})
@@ -3985,8 +4253,29 @@ class MainWindow(FluentWindow):
                 )
                 if self._active_daily_auto_run:
                     retry_config = self.service.load_all()["scheduler"]
-                    if retry_config.get("retry_failed_on_next_auto_start", False):
-                        self._daily_retry_tasks = self._load_retry_tasks(retry_config)
+                    today = datetime.now().date().isoformat()
+                    retry_tasks = (
+                        self._load_retry_tasks(retry_config)
+                        if retry_config.get("retry_failed_on_next_auto_start", False)
+                        else []
+                    )
+                    # 重试预算：每日只补跑一轮。重试轮自身的失败结果会再次写入
+                    # last_failed_tasks，若不消费预算就会无限续跑。
+                    if should_schedule_daily_retry(
+                        is_daily_auto_run=self._active_daily_auto_run,
+                        retry_enabled=bool(retry_config.get("retry_failed_on_next_auto_start", False)),
+                        retry_used=self._daily_retry_used_date == today,
+                        retry_task_count=len(retry_tasks),
+                    ):
+                        self._daily_retry_tasks = retry_tasks
+                        self._daily_retry_used_date = today
+                    else:
+                        self._daily_retry_tasks = []
+                        if retry_tasks:
+                            self.log_view.appendPlainText(
+                                "🔁 今日失败重试已执行过一次，本轮不再重复重试："
+                                + "、".join(task.game.name for task in retry_tasks)
+                            )
                     retry_after_terminal = bool(self._daily_retry_tasks)
                 self._active_daily_auto_run = False
                 if not retry_after_terminal:
@@ -4057,6 +4346,11 @@ class MainWindow(FluentWindow):
                 + list(event.unfinished_tasks)
             )
             ai_summary = ai_analyzer.analyze_failure_report(failure_items)
+            ai_enabled = False
+            try:
+                ai_enabled = bool(ai_analyzer._load_scheduler().get("ai_enabled", False))
+            except Exception:
+                ai_enabled = bool(ai_summary)
             ok = wecom_bot.push_failure(
                 succeeded_games=[item.get("game_name", "") for item in event.succeeded_tasks],
                 total=event.total,
@@ -4064,6 +4358,7 @@ class MainWindow(FluentWindow):
                 timeout_tasks=event.timeout_tasks,
                 unfinished_tasks=event.unfinished_tasks,
                 ai_diagnosis=ai_summary,
+                ai_enabled=ai_enabled,
             )
             detail = wecom_bot.last_notification_failure()
             self.notification_finished.emit(
@@ -4216,6 +4511,8 @@ class MainWindow(FluentWindow):
 
             # 候选重试任务在首轮结束后从本轮 terminal event 生成。
             self._daily_retry_tasks = []
+            # 新的一天开始，重置重试预算（今天允许一次重试）。
+            self._daily_retry_used_date = ""
 
             # ① 日历联动：检查今天是否有版本更新/维护事件，自动排除对应游戏
             excluded_game_ids: set[str] = set()
@@ -4253,15 +4550,23 @@ class MainWindow(FluentWindow):
                 is_daily_auto=True,
             )
 
-    def _process_calendar_triggers(self) -> None:
-        """每日一次的日历联动触发：前瞻直播→兑换码扫描，卡池开放→攻略图搜索。
+    # 卡池联动的扫描间隔（秒）。事件入库时间不可控（可能当天很晚才同步到），
+    # 因此不再"每天只查一次"，而是周期扫描 + 用持久化状态去重/重试。
+    _CALENDAR_TRIGGER_SCAN_SECONDS = 10 * 60
 
-        用 _last_calendar_trigger_date 确保每天只执行一次。
+    def _process_calendar_triggers(self) -> None:
+        """日历联动扫描：前瞻直播次日→兑换码扫描，卡池开放当天→攻略图搜索。
+
+        由 _poll_events（每 300ms）驱动，用 _last_calendar_trigger_scan_at 节流，
+        每 _CALENDAR_TRIGGER_SCAN_SECONDS 真正扫描一次。去重与重试依靠攻略索引里
+        持久化的触发状态（而非内存的"今天已跑过"标记），所以：当天晚入库的事件
+        会被补触发，上次请求失败的事件也能重试。
         """
-        today_str = datetime.now().date().isoformat()
-        if self._last_calendar_trigger_date == today_str:
-            return
-        self._last_calendar_trigger_date = today_str
+        now = datetime.now()
+        if self._last_calendar_trigger_scan_at is not None:
+            if (now - self._last_calendar_trigger_scan_at).total_seconds() < self._CALENDAR_TRIGGER_SCAN_SECONDS:
+                return
+        self._last_calendar_trigger_scan_at = now
 
         try:
             from bili_tracker import BiliTracker
@@ -4271,86 +4576,142 @@ class MainWindow(FluentWindow):
             self.log_view.appendPlainText(f"[日历联动] 获取日历事件失败：{exc}")
             return
 
-        today = datetime.now().date()
-        yesterday = today - timedelta(days=1)
-
-        # ② 前瞻直播/活动次日 → 兑换码扫描
-        code_service = None
-        code_game_ids: list[str] = []
+        today = now.date()
+        # ② 前瞻直播/活动次日 → 兑换码扫描（仍保持每天一次语义）
         if self.service.load_all()["scheduler"].get("calendar_auto_code_scan", True):
-            for evt in all_events:
-                if evt.calendar_hidden:
-                    continue
-                # 判断是否为"版本前瞻"类事件：ai_subtype 或标题含关键词
-                is_preview = (
-                    evt.ai_subtype == "版本前瞻"
-                    or (evt.ai_type == "版本更新" and "前瞻" in (evt.title or ""))
-                    or (evt.event_type == "version" and "前瞻" in (evt.title or ""))
-                )
-                if not is_preview:
-                    continue
-                # 事件昨天开始 → 今天触发扫描
-                evt_start = (evt.ai_start or evt.start_time).date() if (evt.ai_start or evt.start_time) else None
-                if evt_start != yesterday:
-                    continue
-                code_game_ids.append(evt.game_id)
-                game_name = tracker.get_game_name(evt.game_id)
-                self.log_view.appendPlainText(
-                    f"[日历联动] 📢 检测到昨日“{evt.title}”，已自动触发 {game_name} 的兑换码扫描")
+            self._scan_preview_code_triggers(tracker, all_events, today)
+        # ③ 卡池开放当天 → 攻略图搜索（增量 + 失败重试）
+        self._scan_pool_guide_triggers(tracker, all_events, today)
 
-        if code_game_ids:
+    def _scan_preview_code_triggers(self, tracker, all_events: list, today) -> None:
+        """版本前瞻次日 → 兑换码扫描；只有真正入队成功才记当天已扫。"""
+        today_str = today.isoformat()
+        if self._last_calendar_trigger_date == today_str:
+            return
+        yesterday = today - timedelta(days=1)
+        code_game_ids: list[str] = []
+        for evt in all_events:
+            if evt.calendar_hidden:
+                continue
+            # 判断是否为"版本前瞻"类事件：ai_subtype 或标题含关键词
+            is_preview = (
+                evt.ai_subtype == "版本前瞻"
+                or (evt.ai_type == "版本更新" and "前瞻" in (evt.title or ""))
+                or (evt.event_type == "version" and "前瞻" in (evt.title or ""))
+            )
+            if not is_preview:
+                continue
+            # 事件昨天开始 → 今天触发扫描
+            evt_start = (evt.ai_start or evt.start_time).date() if (evt.ai_start or evt.start_time) else None
+            if evt_start != yesterday:
+                continue
+            code_game_ids.append(evt.game_id)
+            game_name = tracker.get_game_name(evt.game_id)
+            self.log_view.appendPlainText(
+                f"[日历联动] 📢 检测到昨日“{evt.title}”，已自动触发 {game_name} 的兑换码扫描")
+
+        if not code_game_ids:
+            # 不写当天标记：今天晚些时候同步进来的前瞻事件还能补触发。
+            return
+        try:
+            from bili_code_service import BiliCodeService
+            code_service = BiliCodeService(self.base_dir)
+            for gid in code_game_ids:
+                code_service.enqueue(gid, force=True)
+            threading.Thread(
+                target=lambda: asyncio.run(code_service.run_queue()),
+                daemon=True, name="code-calendar-trigger",
+            ).start()
+        except Exception as exc:
+            self.log_view.appendPlainText(f"[日历联动] 兑换码扫描触发失败：{exc}")
+            return
+        self._last_calendar_trigger_date = today_str
+
+    def _scan_pool_guide_triggers(self, tracker, all_events: list, today) -> None:
+        """卡池开放当天 → 攻略图搜索：增量补触发 + 失败重试 + 全链路留痕。"""
+        if not self.service.load_all()["scheduler"].get("calendar_auto_guide_search", True):
+            return
+        try:
+            from bili_guide_service import GuideDiscoveryService, due_calendar_guide_events
+            guide_service = GuideDiscoveryService(self.base_dir)
+        except Exception as exc:
+            self.log_view.appendPlainText(f"[日历联动] 创建攻略图服务失败：{exc}")
+            return
+        try:
+            pending = due_calendar_guide_events(all_events, today, guide_service.get_trigger_status)
+        except Exception as exc:
+            self.log_view.appendPlainText(f"[日历联动] 筛选待检索卡池事件失败：{exc}")
+            return
+        for evt, reason in pending:
+            trigger_id = str(getattr(evt, "dynamic_id", "") or "")
+            if not trigger_id:
+                continue
+            # 同步入库路径可能已经把它排进队列，避免同一事件重复检索。
             try:
-                from bili_code_service import BiliCodeService
-                code_service = BiliCodeService(self.base_dir)
-                for gid in code_game_ids:
-                    code_service.enqueue(gid, force=True)
-                import asyncio
+                if guide_service.is_queued(trigger_id):
+                    continue
+                attempts = guide_service.mark_trigger_attempt(trigger_id)
+            except Exception as exc:
+                self.log_view.appendPlainText(f"[日历联动] 记录检索尝试失败：{exc}")
+                attempts = 1
+            game_name = tracker.get_game_name(evt.game_id)
+            self.log_view.appendPlainText(
+                f"[日历联动] 📢 检测到今天“{evt.title}”卡池开放（{reason}，第 {attempts} 次），"
+                f"已触发 {game_name} 的攻略图搜索")
+            try:
+                # 在后台线程中执行攻略图搜索（带异常捕获，失败结果回写界面日志）。
                 threading.Thread(
-                    target=lambda: asyncio.run(code_service.run_queue()),
-                    daemon=True, name="code-calendar-trigger",
+                    target=self._guide_event_search_worker,
+                    args=(trigger_id, self._guide_event_snapshot(evt)),
+                    daemon=True, name="guide-calendar-trigger",
                 ).start()
             except Exception as exc:
-                self.log_view.appendPlainText(f"[日历联动] 兑换码扫描触发失败：{exc}")
+                self.log_view.appendPlainText(f"[日历联动] 攻略图搜索触发失败：{exc}")
 
-        # ③ 卡池开放当天 → 攻略图搜索
-        if self.service.load_all()["scheduler"].get("calendar_auto_guide_search", True):
-            try:
-                from bili_guide_service import GuideDiscoveryService
-                guide_service = GuideDiscoveryService(self.base_dir)
-            except Exception as exc:
-                self.log_view.appendPlainText(f"[日历联动] 创建攻略图服务失败：{exc}")
-                guide_service = None
+    @staticmethod
+    def _guide_event_snapshot(event) -> dict:
+        """构造字段完整的事件快照（含 AI 对象与起止时间）供检索使用。
 
-            if guide_service is not None:
-                for evt in all_events:
-                    if evt.calendar_hidden:
-                        continue
-                    # 判断是否为卡池开放事件
-                    is_banner = (
-                        evt.ai_subtype == "卡池开放"
-                        or (evt.ai_type == "活动" and "卡池" in (evt.title or ""))
-                        or (evt.event_type == "activity" and "卡池" in (evt.title or ""))
-                    )
-                    if not is_banner:
-                        continue
-                    # 事件今天开始 → 触发攻略图搜索
-                    evt_start = (evt.ai_start or evt.start_time).date() if (evt.ai_start or evt.start_time) else None
-                    if evt_start != today:
-                        continue
-                    game_name = tracker.get_game_name(evt.game_id)
-                    self.log_view.appendPlainText(
-                        f"[日历联动] 📢 检测到今天“{evt.title}”卡池开放，已自动触发 {game_name} 的攻略图搜索")
-                    try:
-                        # 在后台线程中执行攻略图搜索
-                        import asyncio
-                        threading.Thread(
-                            target=lambda e=evt: asyncio.run(
-                                guide_service.discover_for_event(e, force_refresh=True)
-                            ),
-                            daemon=True, name="guide-calendar-trigger",
-                        ).start()
-                    except Exception as exc:
-                        self.log_view.appendPlainText(f"[日历联动] 攻略图搜索触发失败：{exc}")
+        过去缺 ai_subjects/ai_start，服务侧只能从标题重新猜对象，很容易猜空后
+        静默跳过；这里直接带上 AI 已提取的对象。
+        """
+        def iso(value):
+            return value.isoformat() if value else None
+
+        return {
+            "dynamic_id": str(getattr(event, "dynamic_id", "") or ""),
+            "game_id": str(getattr(event, "game_id", "") or ""),
+            "event_type": str(getattr(event, "event_type", "activity") or "activity"),
+            "title": str(getattr(event, "title", "") or ""),
+            "raw_text": str(getattr(event, "raw_text", "") or ""),
+            "ai_subtype": str(getattr(event, "ai_subtype", "") or ""),
+            "ai_summary": str(getattr(event, "ai_summary", "") or ""),
+            "ai_subjects": list(getattr(event, "ai_subjects", []) or []),
+            "ai_start": iso(getattr(event, "ai_start", None)),
+            "ai_end": iso(getattr(event, "ai_end", None)),
+            "start_time": iso(getattr(event, "start_time", None)),
+            "end_time": iso(getattr(event, "end_time", None)),
+        }
+
+    def _guide_event_search_worker(self, trigger_id: str, snapshot: dict) -> None:
+        """后台执行一次日历事件检索，把结果（含失败原因）回写 UI 日志。"""
+        try:
+            from bili_guide_service import GuideDiscoveryService
+            service = GuideDiscoveryService(self.base_dir)
+            asyncio.run(service.discover_for_event(snapshot, force_refresh=True))
+            status = service.get_trigger_status(trigger_id) or service.last_status.get(trigger_id, {})
+            state = str(status.get("status", "") or "unknown")
+            detail = str(status.get("error_message", "") or "")
+            message = f"[日历联动] 攻略图检索结束：{state}"
+            if detail:
+                message += f"（{detail[:120]}）"
+        except Exception as exc:
+            message = f"[日历联动] 攻略图检索异常：{str(exc)[:160]}"
+        self.calendar_guide_search_finished.emit(message)
+
+    def _on_calendar_guide_search_finished(self, message: str) -> None:
+        self.log_view.appendPlainText(message)
+        self._reload_local_guide_candidates()
 
     def _reset_daily_statuses(self) -> None:
         today = datetime.now().date().isoformat()
@@ -4439,6 +4800,10 @@ class MainWindow(FluentWindow):
         if self.scheduler.is_running():
             self.scheduler.stop()
             self.scheduler.wait(5.0)
+        # 宏库手动试运行也必须在真正退出前停下，避免前台键鼠状态残留。
+        runner = self._manual_macro_runner
+        if runner is not None and runner.running:
+            runner.stop("应用退出")
         self._restore_scheduler_power_mode()
         self.tray.stop()
         event.accept()

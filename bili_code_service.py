@@ -27,6 +27,13 @@ COMMON_NON_CODES = {
     "CLASS", "KEYWORD", "STRONG",
 }
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9](?:[A-Za-z0-9-]{2,30}[A-Za-z0-9])?)(?![A-Za-z0-9])")
+# URL 片段定位：从协议头/域名起点一直吃到空白为止。
+# 用 span 而不是「命中点前 N 个字符」窗口，是因为分享文案常用「删汉字」这类
+# 混淆手法插入中文（https://pan.删汉字baidu.com/s/删汉字1f91hPL1q2Fnr），
+# 窗口看不到协议头导致 URL 内部片段被当成兑换码抓进库。
+URL_SPAN_RE = re.compile(r"(?:https?://|www\.)\S+", re.I)
+# 「提取码: xxxx」「密码：xxxx」这类网盘口令，紧跟在标记后的 token 不是兑换码。
+EXTRACTION_KEY_RE = re.compile(r"(?:提取码|提取密码|密码|访问码|pwd|password)\s*[:：=]?\s*$", re.I)
 SEARCH_CANDIDATE_MIN_CONFIDENCE = 0.30
 
 
@@ -95,6 +102,23 @@ def normalize_code(value: str) -> str:
     return re.sub(r"\s+", "", str(value or "").strip(" \t\r\n，。,.、;；:：()（）[]【】{}<>《》\"'`" )).upper()
 
 
+def _inside_url_span(text: str, start: int, end: int) -> bool:
+    """判断 [start, end) 这段 token 是否落在某个 URL 内部。
+
+    与旧实现「看命中点前 24 个字符里有没有 http」不同，这里先定位整段 URL
+    的边界再判断包含关系。原因：分享文案常用「删汉字」等混淆手段插中文
+    （``https://pan.删汉字baidu.com/s/删汉字1f91hPL1q2Fnr``），token 距离协议头
+    可能超过 24 字符，窗口判定会漏；而 span 判定与距离无关。
+    """
+    for match in URL_SPAN_RE.finditer(text):
+        if match.start() <= start and end <= match.end():
+            return True
+        # token 出现在 URL 之后就不用再往后找了。
+        if match.start() > end:
+            break
+    return False
+
+
 def _is_excluded_token(token: str, text: str, start: int, end: int, *, explicit_context: bool) -> bool:
     normalized = token.upper()
     if normalized in COMMON_NON_CODES:
@@ -104,7 +128,11 @@ def _is_excluded_token(token: str, text: str, start: int, end: int, *, explicit_
     around = before + after
     if "#" in before and "#" in after:
         return True
-    if re.search(r"https?://|www\.|b23\.tv", before, re.I):
+    # URL 内部片段：域名、路径、查询参数一律不是兑换码。
+    if _inside_url_span(text, start, end):
+        return True
+    # 网盘分享的「提取码: xxxx」：标记紧跟在该 token 之前。
+    if EXTRACTION_KEY_RE.search(before):
         return True
     if re.match(r"BV[0-9A-Z]{8,}$", normalized):
         return True
@@ -214,10 +242,26 @@ class CodeExtractor:
         is_pinned: bool = False,
         is_uploader: bool = False,
         ordinary_comment: bool = False,
+        ai_reviewer: "CodeAiReviewer | None" = None,
     ) -> list[CodeFinding]:
+        """从一段文本里提取候选码并算置信度。
+
+        Args:
+            text: 待分析的帖子/评论原文。
+            evidence: 来源证据（会被附加到每条 finding 上）。
+            official: 是否来自官方账号。
+            is_pinned: 是否置顶。
+            is_uploader: 是否 UP 主本人。
+            ordinary_comment: 是否普通（非置顶/非 UP）评论。
+            ai_reviewer: 可选的 AI 复核器；传入后先由正则提取，再交 AI 剔除
+                单词、URL 片段等误报。为 None 或 AI 不可用时退化为纯正则。
+        """
         text = str(text or "")
         explicit = bool(re.search("|".join(map(re.escape, CODE_CONTEXT_KEYWORDS)), text, re.I))
         values = extract_codes(text, explicit_context=explicit)
+        if ai_reviewer is not None and values:
+            # 正则先收紧，再让 AI 复核；AI 只做删减，不会凭空新增候选。
+            values = ai_reviewer.review(text, values)
         expiry = parse_expiry(text)
         valid_from = parse_valid_from(text)
         reward = next((line.strip()[:160] for line in text.splitlines() if any(key in line for key in REWARD_KEYWORDS)), None)
@@ -242,10 +286,148 @@ class CodeExtractor:
         return findings
 
 
+class CodeAiReviewer:
+    """用 AI 复核正则提取出的候选码，剔除单词/URL 片段等误报。
+
+    正则判定「长得像不像」，无法区分纯字母英文单词（``GTA6``、``AK12``、
+    ``DOGE``）与真正的兑换码。这里把原文 + 候选交给 ``ai_analyzer`` 复核。
+
+    设计要点：
+    - **缓存**：按「候选码 + 原文指纹」缓存判定结果，同一批文本不会重复计费；
+    - **降级**：AI 关闭、未配置 key 或调用失败时，原样返回正则结果，
+      不让 AI 成为扫描链路的单点故障；
+    - **保守**：AI 只会「删」不会「加」——回复里的码必须出现在候选列表中，
+      防止模型幻觉凭空造出兑换码。
+    """
+
+    def __init__(self, base_dir: Path | str | None = None, review_fn: Any | None = None, *, max_calls_per_run: int = 12) -> None:
+        self.base_dir = Path(base_dir or Path(__file__).resolve().parent)
+        self.cache_path = self.base_dir / "data" / "bili_codes" / "ai_review.json"
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self.review_fn = review_fn
+        # 单次扫描的 AI 调用预算：一次扫描可能解析出上百段文本，
+        # 无上限会烧掉大量 token 且拖慢扫描。
+        self.max_calls_per_run = max(0, int(max_calls_per_run))
+        self._calls_this_run = 0
+
+    def reset_budget(self) -> None:
+        """开始新一次扫描时重置 AI 调用预算。"""
+        self._calls_this_run = 0
+
+    def _call_review(self, text: str, candidates: list[str]) -> str:
+        """调用 AI 复核；未注入 review_fn 时按需导入 ai_analyzer。"""
+        if self.review_fn is not None:
+            return str(self.review_fn(text, candidates) or "")
+        try:
+            import ai_analyzer
+            return str(ai_analyzer.review_redemption_codes(text, candidates) or "")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _text_key(text: str, codes: list[str]) -> str:
+        """缓存键：原文 + 候选列表一起指纹。
+
+        只按原文指纹会出问题——正则规则收紧后同一段文字提取出的候选会变，
+        命中旧缓存就会拿到与实际候选不匹配的结论（漏码或错删）。
+        """
+        joined = "|".join(sorted(str(code).upper() for code in codes))
+        return hashlib.sha256(f"{text}\n{joined}".encode("utf-8")).hexdigest()[:32]
+
+    def _read_cache(self) -> dict[str, Any]:
+        if not self.cache_path.exists():
+            return {}
+        try:
+            value = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _write_cache(self, value: dict[str, Any]) -> None:
+        with self._lock:
+            # 缓存只保留最近的条目，避免无限增长。
+            if len(value) > 4000:
+                for key in list(value)[: len(value) - 4000]:
+                    value.pop(key, None)
+            ConfigService._atomic_json_write(self.cache_path, value)
+
+    def review(self, text: str, codes: list[str]) -> list[str]:
+        """复核一批候选码，返回保留下来的码。
+
+        Args:
+            text: 候选码来源原文（用于给 AI 提供上下文）。
+            codes: 正则（已收紧）提取出的候选码。
+
+        Returns:
+            保留下来的码列表。AI 不可用时原样返回 ``codes``。
+        """
+        if not codes:
+            return []
+        key = self._text_key(text, codes)
+        cache = self._read_cache()
+        cached = cache.get(key)
+        if isinstance(cached, dict) and isinstance(cached.get("kept"), list):
+            allowed = {str(item) for item in cached["kept"]}
+            return [code for code in codes if code in allowed]
+        # 预算用尽时不再调用 AI，直接沿用正则结果（未复核不等于否定）。
+        if self._calls_this_run >= self.max_calls_per_run:
+            return list(codes)
+        self._calls_this_run += 1
+        reply = self._call_review(text, codes).strip()
+        kept = self._parse_reply(reply, codes)
+        if kept is None:
+            # AI 不可用/回复无法解析：降级为纯正则结果，不缓存失败结论。
+            return list(codes)
+        cache[key] = {"kept": kept, "reviewed_at": _now().isoformat()}
+        self._write_cache(cache)
+        # AI 只做删除：候选中未被 AI 认领的都剔除。
+        allowed = {code for code in kept}
+        return [code for code in codes if code in allowed]
+
+    @staticmethod
+    def _parse_reply(reply: str, codes: list[str]) -> list[str] | None:
+        """解析 AI 回复为码列表；无法解析时返回 None（表示降级）。
+
+        模型偶尔会裹上 Markdown 代码块或多余说明，因此先从回复里提取第一个
+        JSON 数组；提取失败就退回「逐词匹配候选」的宽松解析。
+
+        重要：``[]``（明确的「没有兑换码」）与「回复无法解析」必须区分开。
+        前者是有效判定，应删掉全部候选；后者说明 AI 输出无效（例如复述了
+        无关文本、被截断），此时必须返回 None 让调用方降级为纯正则结果，
+        否则一次无效回复会把整批真码全部丢掉。
+        """
+        text = str(reply or "").strip()
+        if not text:
+            return None
+        candidates = {code.upper() for code in codes}
+        # 优先解析 JSON 数组（提示词要求的标准输出）。
+        start = text.find("[")
+        end = text.rfind("]")
+        if 0 <= start < end:
+            try:
+                values = json.loads(text[start:end + 1])
+            except (ValueError, TypeError):
+                values = None
+            if isinstance(values, list):
+                kept = [
+                    str(item).strip().upper() for item in values
+                    if str(item).strip().upper() in candidates
+                ]
+                return list(dict.fromkeys(kept))
+        # 退路：逐词比对，只要模型复述了候选就算保留。
+        found = re.findall(r"[A-Za-z0-9][A-Za-z0-9-]{2,30}", text)
+        kept = [item.upper() for item in found if item.upper() in candidates]
+        if not kept:
+            # 既没有 JSON 数组、也没提到任何候选 → 输出无法解读，交给调用方降级。
+            return None
+        return list(dict.fromkeys(kept))
+
+
 class BiliCodeService:
     """Independent code configuration, index, scan and local usage state."""
 
-    def __init__(self, base_dir: Path | str | None = None, gateway: BiliContentGateway | None = None) -> None:
+    def __init__(self, base_dir: Path | str | None = None, gateway: BiliContentGateway | None = None, ai_reviewer: "CodeAiReviewer | None" = None) -> None:
         self.base_dir = Path(base_dir or Path(__file__).resolve().parent)
         self.config = ConfigService(self.base_dir)
         self.gateway = gateway
@@ -253,6 +435,9 @@ class BiliCodeService:
         self.index_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.last_status: dict[str, Any] = {}
+        # AI 复核器：默认按需创建，可注入替身便于测试。AI 未启用时它会
+        # 自动降级为纯正则结果，扫描链路不依赖 AI 可用性。
+        self.ai_reviewer = ai_reviewer if ai_reviewer is not None else CodeAiReviewer(self.base_dir)
 
     # ---- configuration and index -------------------------------------
     def _module_config(self) -> dict[str, Any]:
@@ -537,7 +722,7 @@ class BiliCodeService:
             False,
             published_at=post.published_at,
         )
-        return CodeExtractor.findings_for_text(post.text, evidence=evidence, official=official)
+        return CodeExtractor.findings_for_text(post.text, evidence=evidence, official=official, ai_reviewer=self.ai_reviewer)
 
     async def scan_game(
         self,
@@ -571,6 +756,8 @@ class BiliCodeService:
             request_interval_ms=global_config.get("request_interval_ms", 2000),
             credential=self._load_bili_credential(),
         )
+        # 每次扫描重置 AI 复核预算，避免跨扫描累计导致后续扫描再也用不上 AI。
+        self.ai_reviewer.reset_budget()
         official_uid = int(entry["official_uid"]) if entry.get("official_uid") not in (None, "") else None
         posts: list[BiliPost] = []
         source_errors: list[tuple[str, str, str]] = []
@@ -654,7 +841,7 @@ class BiliCodeService:
                         comment.rpid,
                         published_at=post.published_at,
                     )
-                    findings.extend(CodeExtractor.findings_for_text(comment_text, evidence=comment_evidence, official=comment_evidence.is_official, is_pinned=comment.is_pinned, is_uploader=comment.is_uploader, ordinary_comment=not comment.is_pinned and not comment.is_uploader))
+                    findings.extend(CodeExtractor.findings_for_text(comment_text, evidence=comment_evidence, official=comment_evidence.is_official, is_pinned=comment.is_pinned, is_uploader=comment.is_uploader, ordinary_comment=not comment.is_pinned and not comment.is_uploader, ai_reviewer=self.ai_reviewer))
             for post in fresh_posts.values():
                 seen_sources[self._source_key(game_id, post)] = attempt.isoformat()
             self._merge_findings(game_id, findings, index)

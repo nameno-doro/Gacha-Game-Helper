@@ -2,8 +2,9 @@
 推送鸣潮下次更新日期到企业微信
 """
 import asyncio
+import os
 import sys
-sys.path.insert(0, r"C:\Users\10973\Documents\mobile_scripts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bili_tracker import BiliTracker, ConfigManager
 from wecom_bot import push_update_found

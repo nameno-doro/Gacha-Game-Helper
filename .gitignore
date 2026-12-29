@@ -58,8 +58,18 @@ cache/
 data/
 node_modules/
 tmp/
-tools/
 .mcp.json
+
+# tools/ 下多为本地临时脚本，整体忽略；
+# 但代码签名工具链需要随仓库分发，因此显式放行。
+tools/*
+!tools/code_signing.py
+!tools/README-code-signing.md
+
+# 代码签名私钥与证书：绝不入版本库（含私钥，泄露即可伪造签名）
+tools/signing-certs/
+*.pfx
+*.cer
 
 # Local Codex and analysis workspace metadata
 .agents/
@@ -78,3 +88,7 @@ htmlcov/
 *.secret
 *.pem
 *.key
+
+# 本地备份与运行事件数据（含第三方脚本完整副本、游戏配置与用户报告）
+_backup/
+*.jsonl

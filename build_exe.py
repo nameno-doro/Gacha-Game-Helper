@@ -205,6 +205,25 @@ if exe_path.exists():
 else:
     print("[build] WARN 未找到 exe 文件，请检查 dist 目录")
 
+# ── 代码签名（可选）─────────────────────────────────
+# 说明：项目使用自签名证书，签名只对已导入该根证书的机器有效。
+# 若未安装证书，这里只提示不中断构建，避免影响正常打包。
+if exe_path.exists():
+    _signer = PROJECT_DIR / "tools" / "code_signing.py"
+    if _signer.exists():
+        print("[build] 正在代码签名 ...")
+        _sign = subprocess.run(
+            [sys.executable, str(_signer), "sign", "--exe", str(exe_path)],
+            capture_output=False, cwd=PROJECT_DIR,
+        )
+        if _sign.returncode != 0:
+            print("[build] WARN 代码签名未完成（证书可能未安装），"
+                  "产物仍可使用但会显示未知发布者")
+        else:
+            print("[build] OK 代码签名完成")
+    else:
+        print("[build] WARN 未找到 tools/code_signing.py，跳过签名")
+
 # 清理临时构建目录（强制删除）
 _cleanup_cmd = [
     "powershell", "-Command",

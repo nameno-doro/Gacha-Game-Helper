@@ -828,7 +828,10 @@ async def auto_discover_missing_uids() -> dict[str, dict]:
     """
     from config_service import ConfigService
 
-    lib = ConfigService().load_games()
+    # 复用模块级 BASE_DIR（开发环境=项目根，冻结版=EXE 目录），
+    # 不能无参构造 ConfigService()——那会退回到 config_service 所在目录，
+    # 在打包运行时读到与 bili_tracker 不同的配置树。
+    lib = ConfigService(BASE_DIR).load_games()
     candidates = [
         g for g in lib
         if g.get("id") and g.get("name") and not g.get("tracking_only")

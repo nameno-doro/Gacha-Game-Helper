@@ -1,0 +1,38 @@
+# 覆盖率配置（docs/自动化测试方案.md 2.5 第 4 条：核心服务层目标 ≥ 70%）
+[run]
+branch = True
+source = .
+# 第三方脚本与本地运行时目录不属于本项目的被测代码。
+omit =
+    tests/*
+    auto_mobilegame/*
+    node_modules/*
+    work/*
+    tmp/*
+    tools/*
+    outputs/*
+    dist/*
+    build/*
+    __pycache__/*
+    .venv/*
+    venv/*
+    # 纯 GUI 布局代码：构件由 pytest-qt 冒烟覆盖，行覆盖率无参考价值。
+    app_ui/main_window.py
+    # 打包/更新脚本与一次性运维脚本。
+    build_exe.py
+    push_all_updates.py
+    push_next_update.py
+    launcher.py
+    ui_entry.py
+
+[report]
+# 不因覆盖率不足让 CI 失败（首次接入先建立基线），只在报告里展示。
+fail_under = 0
+show_missing = True
+skip_covered = False
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    raise NotImplementedError
+    if __name__ == .__main__.:
+    \.\.\.

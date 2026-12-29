@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config_service import ConfigService
-from macro_engine.models import Macro, MacroMeta, WindowSignature
+from macro_engine.models import Macro, MacroMeta, WindowSignature, is_volatile_class_name
 from macro_engine.recorder import MacroRecorder
 from macro_engine.storage import save_macro
 from macro_engine.window_guard import WindowGuard
@@ -73,7 +73,9 @@ class MacroService:
             id=uuid.uuid4().hex,
             name=name.strip() or "未命名宏",
             game_id=game_id,
-            target=WindowSignature(title_pattern=re.escape(target.title), process_name=target.process_name, class_name=target.class_name),
+            # 类名可能是 WPF 的 HwndWrapper[name;;GUID]（GUID 每个进程实例都变），
+            # 记进宏会让它下次启动必然失配，这类易失值一律留空（空值不参与类名校验）。
+            target=WindowSignature(title_pattern=re.escape(target.title), process_name=target.process_name, class_name="" if is_volatile_class_name(target.class_name) else target.class_name),
             screen_width=target.screen_width,
             screen_height=target.screen_height,
             window_width=target.width,
